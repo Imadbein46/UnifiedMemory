@@ -56,10 +56,14 @@ struct Config {
     int vkFps = 0x78; // F9
     int vkUm  = 0x79; // F10
     int vkLat = 0x7A; // F11
+    int vkCache = 0x77; // F8
     // start-up state
     bool startFps = true;
     bool startUm  = true;
     bool startLat = true;
+    bool startCache = true;
+    // CPU cache (large L3 / 3D V-Cache)
+    int  minL3AdvantagePct = 25;
     // overlay
     int overlayMode = 0; // 0 = overlay window, 1 = game window title
     int overlayX    = 10;
@@ -88,6 +92,7 @@ SRWLOCK      g_logLock = SRWLOCK_INIT;
 std::atomic<bool> g_fpsOn{false};
 std::atomic<bool> g_umOn{false};
 std::atomic<bool> g_latOn{false};
+std::atomic<bool> g_cacheOn{false};
 
 void Log(const char* fmt, ...) {
     if (!g_cfg.log || g_logPath.empty()) return;
@@ -141,10 +146,13 @@ void LoadConfig() {
     g_cfg.vkFps = IniKey(L"Hotkeys", L"FpsLatency", 0x78);
     g_cfg.vkUm  = IniKey(L"Hotkeys", L"UnifiedMemory", 0x79);
     g_cfg.vkLat = IniKey(L"Hotkeys", L"UnifiedMemoryLatency", 0x7A);
+    g_cfg.vkCache = IniKey(L"Hotkeys", L"CpuCache", 0x77);
 
     g_cfg.startFps = IniInt(L"General", L"FpsLatencyOnAtStart", 1) != 0;
     g_cfg.startUm  = IniInt(L"General", L"UnifiedMemoryOnAtStart", 1) != 0;
     g_cfg.startLat = IniInt(L"General", L"UnifiedMemoryLatencyOnAtStart", 1) != 0;
+    g_cfg.startCache = IniInt(L"General", L"CpuCacheOnAtStart", 1) != 0;
+    g_cfg.minL3AdvantagePct = um::ClampInt(IniInt(L"CpuCache", L"MinL3AdvantagePercent", 25), 0, 1000);
     g_cfg.log      = IniInt(L"General", L"Log", 1) != 0;
 
     g_cfg.overlayMode = um::ClampInt(IniInt(L"Overlay", L"Mode", 0), 0, 1);
@@ -764,7 +772,6 @@ struct LatSaved {
     bool  throttle = false;
     bool  prio = false;
     DWORD prioClass = 0;
-    bool  cpuSets = false;
 } g_latSaved;
 
 int PriorityRank(DWORD c) {
@@ -779,60 +786,153 @@ int PriorityRank(DWORD c) {
     }
 }
 
-void ApplyPerformanceCoreSets() {
-    if (!g_api.GetCpuSetInfo || !g_api.SetCpuSets || !g_api.GetCpuSets) {
-        Log("LAT: CPU sets API not available");
-        return;
-    }
+// ---- Shared CPU-set management (CPU cache steering + performance cores) ------
+// "CPU Cache (large L3 / 3D V-Cache)" and "PreferPerformanceCores" both work by
+// setting the process's default CPU sets, so a single function decides the
+// final set. Precedence: cache steering > performance cores > untouched.
+
+struct CpuTopology {
+    bool                       probed = false;
+    size_t                     logicalCpus = 0;
+    um::L3Selection            l3;
+    std::vector<unsigned long> fastCores;
+} g_topo;
+
+bool g_cpuSetsApplied = false;
+
+// SYSTEM_CPU_SET_INFORMATION layout (stable, documented):
+//   +0 DWORD Size, +4 DWORD Type (0 = CpuSetInformation), +8 DWORD Id,
+//   +12 WORD Group, +14 BYTE LogicalProcessorIndex, +18 BYTE EfficiencyClass
+bool ReadCpuSets(std::vector<um::CpuEntry>& out) {
+    if (!g_api.GetCpuSetInfo) return false;
     HANDLE p = GetCurrentProcess();
-
-    ULONG required = 0;
-    const BOOL okQuery = g_api.GetCpuSets(p, nullptr, 0, &required);
-    if (!(okQuery && required == 0)) {
-        Log("LAT: process already has default CPU sets, leaving them alone");
-        return;
-    }
-
     ULONG len = 0;
     g_api.GetCpuSetInfo(nullptr, 0, &len, p, 0); // fails with the needed size
-    if (len == 0) return;
+    if (len == 0) return false;
     std::vector<BYTE> buf(len);
-    if (!g_api.GetCpuSetInfo(buf.data(), len, &len, p, 0)) return;
+    if (!g_api.GetCpuSetInfo(buf.data(), len, &len, p, 0)) return false;
 
-    // SYSTEM_CPU_SET_INFORMATION layout (stable, documented):
-    //   +0 DWORD Size, +4 DWORD Type (0 = CpuSetInformation), +8 DWORD Id, +18 BYTE EfficiencyClass
-    struct Entry { ULONG id; BYTE eff; };
-    std::vector<Entry> entries;
-    BYTE maxEff = 0;
     for (ULONG off = 0; off + 24 <= len;) {
         const BYTE* e = buf.data() + off;
-        DWORD size = 0, type = 0, id = 0;
+        DWORD size = 0, type = 0;
         std::memcpy(&size, e, 4);
         std::memcpy(&type, e + 4, 4);
         if (size < 24 || off + size > len) break;
         if (type == 0) {
+            DWORD id = 0;
+            WORD  grp = 0;
             std::memcpy(&id, e + 8, 4);
-            entries.push_back({id, e[18]});
-            if (e[18] > maxEff) maxEff = e[18];
+            std::memcpy(&grp, e + 12, 2);
+            um::CpuEntry c;
+            c.id    = id;
+            c.group = grp;
+            c.lpi   = e[14];
+            c.eff   = e[18];
+            out.push_back(c);
         }
         off += size;
     }
+    return !out.empty();
+}
 
-    std::vector<ULONG> ids;
-    for (const Entry& en : entries)
-        if (en.eff == maxEff) ids.push_back(en.id);
+bool ReadL3Domains(std::vector<um::CacheEntry>& out) {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len); // fails with the needed size
+    if (len == 0) return false;
+    std::vector<BYTE> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationCache,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+        return false;
 
-    if (ids.empty() || ids.size() == entries.size()) {
-        Log("LAT: CPU has a single core class, nothing to prefer");
+    for (DWORD off = 0; off < len;) {
+        const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* e =
+            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (e->Size == 0 || off + e->Size > len) break;
+        if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+            um::CacheEntry c;
+            c.sizeBytes = e->Cache.CacheSize;
+            c.group     = e->Cache.GroupMask.Group;
+            c.mask      = static_cast<unsigned long long>(e->Cache.GroupMask.Mask);
+            out.push_back(c);
+        }
+        off += e->Size;
+    }
+    return !out.empty();
+}
+
+void ProbeTopology() {
+    if (g_topo.probed) return;
+    g_topo.probed = true;
+
+    std::vector<um::CpuEntry> cpus;
+    if (!ReadCpuSets(cpus)) {
+        Log("CPU: CPU-set information unavailable (needs Windows 10 or newer)");
         return;
     }
-    if (g_api.SetCpuSets(p, ids.data(), static_cast<ULONG>(ids.size()))) {
-        g_latSaved.cpuSets = true;
-        Log("LAT: process pinned to %llu of %llu logical CPUs (efficiency class %u)",
-            static_cast<unsigned long long>(ids.size()), static_cast<unsigned long long>(entries.size()),
-            static_cast<unsigned>(maxEff));
+    g_topo.logicalCpus = cpus.size();
+    g_topo.fastCores   = um::SelectFastestCores(cpus);
+
+    std::vector<um::CacheEntry> caches;
+    if (ReadL3Domains(caches)) {
+        g_topo.l3 = um::SelectLargeL3(caches, cpus, g_cfg.minL3AdvantagePct);
+        Log("CPU: %llu logical CPUs, %llu L3 domain(s), largest %llu MB, smallest %llu MB",
+            static_cast<unsigned long long>(cpus.size()),
+            static_cast<unsigned long long>(g_topo.l3.domains),
+            g_topo.l3.maxBytes / (1024ull * 1024ull), g_topo.l3.minBytes / (1024ull * 1024ull));
+        if (g_topo.l3.asymmetric)
+            Log("CPU: large-L3 domain (3D V-Cache style) found: %llu logical CPUs",
+                static_cast<unsigned long long>(g_topo.l3.ids.size()));
+        else
+            Log("CPU: L3 domains are symmetric, nothing to steer (single-CCD X3D parts need nothing)");
     } else {
-        Log("LAT: SetProcessDefaultCpuSets failed (%lu)", GetLastError());
+        Log("CPU: L3 topology unavailable");
+    }
+    if (!g_topo.fastCores.empty())
+        Log("CPU: hybrid CPU, %llu fast-class logical CPUs",
+            static_cast<unsigned long long>(g_topo.fastCores.size()));
+}
+
+// Called whenever the cache toggle or the latency toggle changes.
+void RecomputeCpuSets() {
+    if (!g_api.SetCpuSets || !g_api.GetCpuSets || !g_api.GetCpuSetInfo) return;
+    ProbeTopology();
+
+    const std::vector<unsigned long>* want = nullptr;
+    const char* why = "";
+    if (g_cacheOn.load() && g_topo.l3.asymmetric && !g_topo.l3.ids.empty()) {
+        want = &g_topo.l3.ids;
+        why  = "large L3 / 3D V-Cache domain";
+    } else if (g_latOn.load() && g_cfg.perfCores && !g_topo.fastCores.empty()) {
+        want = &g_topo.fastCores;
+        why  = "performance cores";
+    }
+
+    HANDLE p = GetCurrentProcess();
+    if (!want) {
+        if (g_cpuSetsApplied) {
+            if (g_api.SetCpuSets(p, nullptr, 0)) Log("CPU: default CPU sets restored");
+            else Log("CPU: restoring CPU sets failed (%lu)", GetLastError());
+            g_cpuSetsApplied = false;
+        }
+        return;
+    }
+
+    if (!g_cpuSetsApplied) {
+        // If the game already defines its own default CPU sets, leave them alone.
+        ULONG required = 0;
+        const BOOL okQuery = g_api.GetCpuSets(p, nullptr, 0, &required);
+        if (!(okQuery && required == 0)) {
+            Log("CPU: process already has default CPU sets, leaving them alone");
+            return;
+        }
+    }
+    if (g_api.SetCpuSets(p, want->data(), static_cast<ULONG>(want->size()))) {
+        g_cpuSetsApplied = true;
+        Log("CPU: game pinned to %llu of %llu logical CPUs (%s)",
+            static_cast<unsigned long long>(want->size()),
+            static_cast<unsigned long long>(g_topo.logicalCpus), why);
+    } else {
+        Log("CPU: SetProcessDefaultCpuSets failed (%lu)", GetLastError());
     }
 }
 
@@ -877,7 +977,6 @@ void ApplyLatency(bool on) {
             }
         }
 
-        if (g_cfg.perfCores && !g_latSaved.cpuSets) ApplyPerformanceCoreSets();
         Log("LAT: ON");
     } else {
         if (g_latSaved.timer && g_api.NtSetTimer) {
@@ -894,17 +993,26 @@ void ApplyLatency(bool on) {
             SetPriorityClass(p, g_latSaved.prioClass);
             g_latSaved.prio = false;
         }
-        if (g_latSaved.cpuSets && g_api.SetCpuSets) {
-            g_api.SetCpuSets(p, nullptr, 0);
-            g_latSaved.cpuSets = false;
-        }
         Log("LAT: OFF");
     }
 }
 
 // Only the worker thread calls these.
-void SetUm(bool on)  { if (g_umOn.exchange(on)  != on) ApplyUnifiedMemory(on); }
-void SetLat(bool on) { if (g_latOn.exchange(on) != on) ApplyLatency(on); }
+void SetUm(bool on)  { if (g_umOn.exchange(on) != on) ApplyUnifiedMemory(on); }
+void SetLat(bool on) {
+    if (g_latOn.exchange(on) == on) return;
+    ApplyLatency(on);
+    RecomputeCpuSets(); // PreferPerformanceCores depends on this toggle
+}
+void SetCache(bool on) {
+    if (g_cacheOn.exchange(on) == on) return;
+    ProbeTopology();
+    Log("CACHE: %s", on ? "ON" : "OFF");
+    RecomputeCpuSets();
+}
+
+// True when the machine has a distinct large-L3 domain to steer to.
+bool HasLargeL3() { return g_topo.l3.asymmetric && !g_topo.l3.ids.empty(); }
 
 // ===========================================================================
 // Overlay (runs entirely on the worker thread)
@@ -1014,7 +1122,8 @@ void RestoreTitle() {
 }
 
 std::wstring BuildStatusLine() {
-    return Fmt(L"UM: %ls | UM LATENCY: %ls", g_umOn ? L"ON" : L"OFF", g_latOn ? L"ON" : L"OFF");
+    return Fmt(L"UM %ls | LAT %ls | CACHE %ls", g_umOn ? L"ON" : L"OFF", g_latOn ? L"ON" : L"OFF",
+               !g_cacheOn ? L"OFF" : (HasLargeL3() ? L"ON" : L"ON (no big L3)"));
 }
 
 std::wstring BuildText(bool toast, bool oneLine) {
@@ -1069,7 +1178,7 @@ void UpdateOverlay(ULONGLONG now) {
 
     POINT pt = {0, 0};
     ClientToScreen(game, &pt);
-    SetWindowPos(g_ovl, HWND_TOPMOST, pt.x + g_cfg.overlayX, pt.y + g_cfg.overlayY, 440, lines * 20 + 8,
+    SetWindowPos(g_ovl, HWND_TOPMOST, pt.x + g_cfg.overlayX, pt.y + g_cfg.overlayY, 520, lines * 20 + 8,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_ovl, nullptr, TRUE);
 }
@@ -1085,11 +1194,11 @@ void Toast(const std::wstring& msg) {
 // ===========================================================================
 
 void PollHotkeys() {
-    const int keys[3] = {g_cfg.vkFps, g_cfg.vkUm, g_cfg.vkLat};
-    static bool prev[3] = {false, false, false};
+    const int keys[4] = {g_cfg.vkFps, g_cfg.vkUm, g_cfg.vkLat, g_cfg.vkCache};
+    static bool prev[4] = {false, false, false, false};
     const bool focus = GameHasFocus();
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const bool down = focus && keys[i] != 0 && (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
         const bool edge = down && !prev[i];
         prev[i] = down;
@@ -1105,10 +1214,17 @@ void PollHotkeys() {
             const bool on = !g_umOn.load();
             SetUm(on);
             Toast(Fmt(L"Unified Memory: %ls", on ? L"ON" : L"OFF"));
-        } else {
+        } else if (i == 2) {
             const bool on = !g_latOn.load();
             SetLat(on);
             Toast(Fmt(L"Unified Memory Latency: %ls", on ? L"ON" : L"OFF"));
+        } else {
+            const bool on = !g_cacheOn.load();
+            SetCache(on);
+            if (on && !HasLargeL3())
+                Toast(L"CPU Cache: ON (no big-L3 domain, nothing to steer)");
+            else
+                Toast(Fmt(L"CPU Cache (large L3 / V-Cache): %ls", on ? L"ON" : L"OFF"));
         }
     }
 }
@@ -1127,8 +1243,9 @@ DWORD WINAPI WorkerThread(LPVOID) {
 
     LoadConfig();
     Log("UnifiedMemory.asi started (pid %lu, %s)", GetCurrentProcessId(), sizeof(void*) == 8 ? "x64" : "x86");
-    Log("config: fps=%d um=%d lat=%d | startup fps=%d um=%d lat=%d | overlayMode=%d",
-        g_cfg.vkFps, g_cfg.vkUm, g_cfg.vkLat, g_cfg.startFps, g_cfg.startUm, g_cfg.startLat, g_cfg.overlayMode);
+    Log("config: keys fps=%d um=%d lat=%d cache=%d | startup fps=%d um=%d lat=%d cache=%d | overlayMode=%d",
+        g_cfg.vkFps, g_cfg.vkUm, g_cfg.vkLat, g_cfg.vkCache,
+        g_cfg.startFps, g_cfg.startUm, g_cfg.startLat, g_cfg.startCache, g_cfg.overlayMode);
 
     LoadDynApi();
 
@@ -1145,6 +1262,7 @@ DWORD WINAPI WorkerThread(LPVOID) {
 
     g_fpsOn = g_cfg.startFps;
     SetUm(g_cfg.startUm);
+    SetCache(g_cfg.startCache); // before SetLat: cache steering takes precedence over PreferPerformanceCores
     SetLat(g_cfg.startLat);
 
     ULONGLONG nextHook = 0, nextUi = 0;
