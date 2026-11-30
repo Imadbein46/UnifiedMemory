@@ -92,6 +92,79 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// CPU topology selection (pure logic; the plugin feeds it data from Windows)
+// ---------------------------------------------------------------------------
+
+// One logical processor as reported by GetSystemCpuSetInformation.
+struct CpuEntry {
+    unsigned long  id    = 0; // CPU set id
+    unsigned short group = 0; // processor group
+    unsigned char  lpi   = 0; // logical processor index inside the group
+    unsigned char  eff   = 0; // efficiency class (higher = faster core class)
+};
+
+// One L3 cache domain as reported by GetLogicalProcessorInformationEx(RelationCache).
+struct CacheEntry {
+    unsigned long long sizeBytes = 0;
+    unsigned short     group     = 0;
+    unsigned long long mask      = 0; // logical processors (within `group`) sharing this L3
+};
+
+struct L3Selection {
+    std::vector<unsigned long> ids;     // CPU set ids sitting on the largest L3 (empty if symmetric)
+    unsigned long long         maxBytes = 0;
+    unsigned long long         minBytes = 0;
+    size_t                     domains  = 0;
+    bool                       asymmetric = false;
+};
+
+// Picks the CPUs that share the largest L3, but only when the L3 domains really
+// differ (e.g. AMD X3D dual-CCD: 96 MB vs 32 MB). `minAdvantagePct` is how much
+// bigger (in percent) the largest L3 must be than the smallest.
+inline L3Selection SelectLargeL3(const std::vector<CacheEntry>& caches,
+                                 const std::vector<CpuEntry>& cpus,
+                                 int minAdvantagePct) {
+    L3Selection r;
+    r.domains = caches.size();
+    if (caches.empty()) return r;
+
+    unsigned long long mx = 0, mn = ~0ull;
+    for (const CacheEntry& c : caches) {
+        if (c.sizeBytes > mx) mx = c.sizeBytes;
+        if (c.sizeBytes < mn) mn = c.sizeBytes;
+    }
+    r.maxBytes = mx;
+    r.minBytes = mn;
+    if (minAdvantagePct < 0) minAdvantagePct = 0;
+    if (!(mx > mn && mx * 100ull >= mn * (100ull + static_cast<unsigned long long>(minAdvantagePct))))
+        return r; // symmetric (single L3, or all domains the same size)
+    r.asymmetric = true;
+
+    for (const CacheEntry& c : caches) {
+        if (c.sizeBytes != mx) continue;
+        for (const CpuEntry& p : cpus) {
+            if (p.group == c.group && p.lpi < 64 && ((c.mask >> p.lpi) & 1ull))
+                r.ids.push_back(p.id);
+        }
+    }
+    std::sort(r.ids.begin(), r.ids.end());
+    r.ids.erase(std::unique(r.ids.begin(), r.ids.end()), r.ids.end());
+    return r;
+}
+
+// Hybrid CPUs (Intel P+E cores): ids of the fastest efficiency class.
+// Empty when every CPU is in the same class.
+inline std::vector<unsigned long> SelectFastestCores(const std::vector<CpuEntry>& cpus) {
+    std::vector<unsigned long> ids;
+    if (cpus.empty()) return ids;
+    unsigned char mx = 0;
+    for (const CpuEntry& c : cpus) if (c.eff > mx) mx = c.eff;
+    for (const CpuEntry& c : cpus) if (c.eff == mx) ids.push_back(c.id);
+    if (ids.size() == cpus.size()) ids.clear();
+    return ids;
+}
+
+// ---------------------------------------------------------------------------
 // INI value helpers
 // ---------------------------------------------------------------------------
 
