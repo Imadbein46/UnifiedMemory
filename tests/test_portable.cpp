@@ -110,6 +110,98 @@ int main() {
     CHECK(ParseHotkey("banana", 9) == 9);
     CHECK(ParseHotkey("Fx", 9) == 9);
 
+    // --- CPU topology: dual-CCD X3D (7950X3D-like) --------------------------
+    {
+        const unsigned long long MB = 1024ull * 1024ull;
+        std::vector<CpuEntry> cpus;
+        for (unsigned i = 0; i < 32; ++i) {
+            CpuEntry c;
+            c.id = i; c.group = 0; c.lpi = static_cast<unsigned char>(i); c.eff = 0;
+            cpus.push_back(c);
+        }
+        std::vector<CacheEntry> caches = {
+            {96 * MB, 0, 0x0000FFFFull}, // CCD0 with 3D V-Cache: logical CPUs 0-15
+            {32 * MB, 0, 0xFFFF0000ull}, // CCD1: logical CPUs 16-31
+        };
+        L3Selection s = SelectLargeL3(caches, cpus, 25);
+        CHECK(s.asymmetric);
+        CHECK(s.domains == 2);
+        CHECK(s.maxBytes == 96 * MB);
+        CHECK(s.minBytes == 32 * MB);
+        CHECK(s.ids.size() == 16);
+        CHECK(s.ids.front() == 0 && s.ids.back() == 15);
+
+        // order of the cache list must not matter
+        std::vector<CacheEntry> rev(caches.rbegin(), caches.rend());
+        CHECK(SelectLargeL3(rev, cpus, 25).ids == s.ids);
+
+        // V-Cache on the *second* CCD is picked just the same
+        std::vector<CacheEntry> swapped = {
+            {32 * MB, 0, 0x0000FFFFull},
+            {96 * MB, 0, 0xFFFF0000ull},
+        };
+        L3Selection s2 = SelectLargeL3(swapped, cpus, 25);
+        CHECK(s2.ids.size() == 16 && s2.ids.front() == 16 && s2.ids.back() == 31);
+
+        // advantage threshold: 96 vs 32 is +200%, so a 300% requirement rejects it
+        CHECK(!SelectLargeL3(caches, cpus, 300).asymmetric);
+        CHECK(SelectLargeL3(caches, cpus, 200).asymmetric);
+    }
+
+    // --- CPU topology: single-CCD X3D (7800X3D-like) -> nothing to steer ------
+    {
+        const unsigned long long MB = 1024ull * 1024ull;
+        std::vector<CpuEntry> cpus;
+        for (unsigned i = 0; i < 16; ++i) {
+            CpuEntry c; c.id = i; c.lpi = static_cast<unsigned char>(i);
+            cpus.push_back(c);
+        }
+        std::vector<CacheEntry> one = {{96 * MB, 0, 0xFFFFull}};
+        L3Selection s = SelectLargeL3(one, cpus, 25);
+        CHECK(!s.asymmetric && s.ids.empty() && s.domains == 1);
+
+        std::vector<CacheEntry> equal = {{32 * MB, 0, 0x00FFull}, {32 * MB, 0, 0xFF00ull}};
+        CHECK(!SelectLargeL3(equal, cpus, 0).asymmetric);
+
+        // 10% difference is below a 25% threshold
+        std::vector<CacheEntry> close = {{32 * MB, 0, 0x00FFull}, {35 * MB, 0, 0xFF00ull}};
+        CHECK(!SelectLargeL3(close, cpus, 25).asymmetric);
+        CHECK(SelectLargeL3(close, cpus, 5).asymmetric);
+
+        CHECK(!SelectLargeL3({}, cpus, 25).asymmetric);
+    }
+
+    // --- CPU topology: processor groups are respected ------------------------
+    {
+        const unsigned long long MB = 1024ull * 1024ull;
+        std::vector<CpuEntry> cpus;
+        for (unsigned g = 0; g < 2; ++g)
+            for (unsigned i = 0; i < 4; ++i) {
+                CpuEntry c; c.id = g * 4 + i; c.group = static_cast<unsigned short>(g);
+                c.lpi = static_cast<unsigned char>(i);
+                cpus.push_back(c);
+            }
+        // same mask in two different groups, only group 1 has the big L3
+        std::vector<CacheEntry> caches = {{16 * MB, 0, 0xFull}, {64 * MB, 1, 0xFull}};
+        L3Selection s = SelectLargeL3(caches, cpus, 25);
+        CHECK(s.ids.size() == 4 && s.ids.front() == 4 && s.ids.back() == 7);
+    }
+
+    // --- CPU topology: hybrid P/E cores ---------------------------------------
+    {
+        std::vector<CpuEntry> cpus;
+        for (unsigned i = 0; i < 12; ++i) {
+            CpuEntry c; c.id = i; c.lpi = static_cast<unsigned char>(i);
+            c.eff = i < 8 ? 1 : 0; // 8 P-class logical CPUs, 4 E-cores
+            cpus.push_back(c);
+        }
+        std::vector<unsigned long> p = SelectFastestCores(cpus);
+        CHECK(p.size() == 8 && p.front() == 0 && p.back() == 7);
+        for (CpuEntry& c : cpus) c.eff = 0;
+        CHECK(SelectFastestCores(cpus).empty()); // homogeneous
+        CHECK(SelectFastestCores({}).empty());
+    }
+
     // --- ClampInt / Trim ----------------------------------------------------
     CHECK(ClampInt(-5, 0, 10) == 0);
     CHECK(ClampInt(50, 0, 10) == 10);
