@@ -27,8 +27,17 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <string>
 #include <vector>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#define UMASI_HAVE_CPUID 1
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+#define UMASI_HAVE_CPUID 1
+#endif
 
 #include "MinHook.h"
 #include "portable_util.h"
@@ -41,10 +50,18 @@ namespace {
 
 enum Source : int { SRC_NONE = 0, SRC_D3D9 = 1, SRC_DXGI = 2, SRC_GL = 3, SRC_VK = 4 };
 
+int DxgiApiVersion(); // 10 / 11 / 12 when known, else 0 (defined with the DXGI hooks)
+
 const wchar_t* SourceName(int s) {
     switch (s) {
         case SRC_D3D9: return L"Direct3D 9";
-        case SRC_DXGI: return L"Direct3D 10/11/12 (DXGI)";
+        case SRC_DXGI:
+            switch (DxgiApiVersion()) {
+                case 12: return L"Direct3D 12 (DXGI)";
+                case 11: return L"Direct3D 11 (DXGI)";
+                case 10: return L"Direct3D 10 (DXGI)";
+                default: return L"Direct3D 10/11/12 (DXGI)";
+            }
         case SRC_GL:   return L"OpenGL";
         case SRC_VK:   return L"Vulkan";
         default:       return L"detecting...";
@@ -64,14 +81,19 @@ struct Config {
     bool startCache = true;
     // CPU cache (large L3 / 3D V-Cache)
     int  minL3AdvantagePct = 25;
+    bool pinEqualL3 = true;
+    bool pinFastCores = true; // hybrid Intel: keep the game on the performance cores
+    int  minLogicalCpus = 8;
     // overlay
     int overlayMode = 0; // 0 = overlay window, 1 = game window title
     int overlayX    = 10;
     int overlayY    = 10;
     // unified memory
-    int  wsMinMB    = 1024;
+    bool lockWorkingSet = true;
+    int  wsMinMB    = 0;     // 0 = auto: lock what the game is using right now
     bool prefetch   = true;
     bool memPrio    = true;
+    int  warmPrivateMB = 1024; // 0 = off
     // unified memory latency
     int  timerRes100ns = 5000; // 0.5 ms; 0 = leave timer alone
     bool noThrottle    = true;
@@ -79,6 +101,8 @@ struct Config {
     bool perfCores     = false;
     // misc
     bool log = true;
+    int  logFpsSeconds = 10; // 0 = off
+    int  dummyMode = 1;      // 0 never, 1 late fallback without wrappers, 2 late fallback always
 };
 
 Config g_cfg;
@@ -153,13 +177,20 @@ void LoadConfig() {
     g_cfg.startLat = IniInt(L"General", L"UnifiedMemoryLatencyOnAtStart", 1) != 0;
     g_cfg.startCache = IniInt(L"General", L"CpuCacheOnAtStart", 1) != 0;
     g_cfg.minL3AdvantagePct = um::ClampInt(IniInt(L"CpuCache", L"MinL3AdvantagePercent", 25), 0, 1000);
+    g_cfg.pinEqualL3    = IniInt(L"CpuCache", L"PinEqualL3Domains", 1) != 0;
+    g_cfg.pinFastCores  = IniInt(L"CpuCache", L"PinPerformanceCoresOnHybrid", 1) != 0;
+    g_cfg.minLogicalCpus = um::ClampInt(IniInt(L"CpuCache", L"MinLogicalCpus", 8), 1, 256);
     g_cfg.log      = IniInt(L"General", L"Log", 1) != 0;
+    g_cfg.logFpsSeconds = um::ClampInt(IniInt(L"General", L"LogFpsSeconds", 10), 0, 3600);
+    g_cfg.dummyMode     = um::ClampInt(IniInt(L"Compatibility", L"DummySwapChain", 1), 0, 2);
 
     g_cfg.overlayMode = um::ClampInt(IniInt(L"Overlay", L"Mode", 0), 0, 1);
     g_cfg.overlayX    = um::ClampInt(IniInt(L"Overlay", L"X", 10), 0, 10000);
     g_cfg.overlayY    = um::ClampInt(IniInt(L"Overlay", L"Y", 10), 0, 10000);
 
-    g_cfg.wsMinMB  = um::ClampInt(IniInt(L"UnifiedMemory", L"WorkingSetMinMB", 1024), 0, 65536);
+    g_cfg.lockWorkingSet = IniInt(L"UnifiedMemory", L"LockWorkingSet", 1) != 0;
+    g_cfg.wsMinMB  = um::ClampInt(IniInt(L"UnifiedMemory", L"WorkingSetMinMB", 0), 0, 65536);
+    g_cfg.warmPrivateMB = um::ClampInt(IniInt(L"UnifiedMemory", L"WarmPrivateMemoryMB", 1024), 0, 16384);
     g_cfg.prefetch = IniInt(L"UnifiedMemory", L"PrefetchGameModules", 1) != 0;
     g_cfg.memPrio  = IniInt(L"UnifiedMemory", L"NormalMemoryPriority", 1) != 0;
 
@@ -186,30 +217,67 @@ double NowSec() {
     return static_cast<double>(c.QuadPart) / g_qpf;
 }
 
+std::atomic<int> g_srcPublished{0}; // source adopted by OnFrame, logged by the worker
+
+um::PresenterSelector g_presenter;
+std::atomic<bool>     g_extraPresenter{false}; // another swap chain / layer is presenting too
+
 void ResetStats() {
     AcquireSRWLockExclusive(&g_statLock);
     g_ring.clear();
+    g_presenter.Reset();
     g_srcActive = SRC_NONE;
     g_havePrev  = false;
     ReleaseSRWLockExclusive(&g_statLock);
 }
 
-// Called once per presented frame (outermost present call only).
-// Only the first API that reports frames is counted, so layered calls
-// (e.g. SwapBuffers -> wglSwapBuffers) never double-count. The lock is
-// released if that API goes silent for 2 s.
-void OnFrame(int src) {
+// Window area behind a presenter, 0 if unknown. Called outside g_statLock, and only
+// for objects that are not the counted presenter.
+unsigned long long AreaOf(int src, void* presenter) {
+    HWND hw = nullptr;
+    if (src == SRC_DXGI) {
+        DXGI_SWAP_CHAIN_DESC d = {};
+        if (SUCCEEDED(static_cast<IDXGISwapChain*>(presenter)->GetDesc(&d))) hw = d.OutputWindow;
+    } else if (src == SRC_GL) {
+        hw = WindowFromDC(static_cast<HDC>(presenter));
+    } else if (src == SRC_D3D9) {
+        D3DDEVICE_CREATION_PARAMETERS cp = {};
+        if (SUCCEEDED(static_cast<IDirect3DDevice9*>(presenter)->GetCreationParameters(&cp))) hw = cp.hFocusWindow;
+    }
+    RECT rc;
+    if (!hw || !GetClientRect(hw, &rc)) return 0;
+    return static_cast<unsigned long long>(rc.right - rc.left) * static_cast<unsigned long long>(rc.bottom - rc.top);
+}
+
+// Application-facing APIs outrank the layers they may be translated onto.
+int RankOf(int src) { return (src == SRC_DXGI || src == SRC_D3D9) ? 2 : (src == SRC_VK ? 1 : 0); }
+
+// Called once per present call (outermost on its thread). Exactly one presenter
+// is counted; see um::PresenterSelector for the rules.
+void OnFrame(int src, void* presenter) {
     if (!g_fpsOn.load(std::memory_order_relaxed)) return;
-    const double t = NowSec();
+    const unsigned long long key = reinterpret_cast<uintptr_t>(presenter);
+    double t = NowSec();
+
     AcquireSRWLockExclusive(&g_statLock);
-    if (g_srcActive != src) {
-        if (g_srcActive == SRC_NONE || t - g_lastFrameT > 2.0) {
-            g_srcActive = src;
-            g_ring.clear();
-            g_havePrev = false;
-        } else {
+    const bool current = g_presenter.Touch(key, t);
+    if (!current) ReleaseSRWLockExclusive(&g_statLock);
+
+    if (!current) {
+        const unsigned long long area = AreaOf(src, presenter);
+        AcquireSRWLockExclusive(&g_statLock);
+        t = NowSec();
+        const um::PresenterSelector::Verdict v = g_presenter.Offer(key, RankOf(src), area, t);
+        if (v == um::PresenterSelector::Verdict::Ignore) {
+            g_extraPresenter.store(true);
             ReleaseSRWLockExclusive(&g_statLock);
             return;
+        }
+        if (v == um::PresenterSelector::Verdict::Adopted) {
+            g_srcActive = src;
+            g_srcPublished.store(src);
+            g_ring.clear();
+            g_havePrev = false;
         }
     }
     if (g_havePrev) g_ring.push(t, static_cast<float>((t - g_lastFrameT) * 1000.0));
@@ -221,8 +289,8 @@ void OnFrame(int src) {
 thread_local int t_depth = 0;
 
 struct PresentScope {
-    explicit PresentScope(int src) {
-        if (t_depth++ == 0) OnFrame(src);
+    PresentScope(int src, void* presenter) {
+        if (t_depth++ == 0) OnFrame(src, presenter);
     }
     ~PresentScope() { --t_depth; }
     PresentScope(const PresentScope&)            = delete;
@@ -282,44 +350,119 @@ HWND CreateDummyWindow() {
 }
 
 // ---- Direct3D 9 -----------------------------------------------------------
-// Each detour has its own trampoline pointer. If two of them end up with the
-// same target address MinHook only patches it once and the unused detour is
-// simply never reached.
+// IDirect3D9 / IDirect3D9Ex are lightweight factory objects: each has exactly one
+// implementation class per d3d9.dll, so every instance in the process shares the
+// same vtable. Hooking CreateDevice / CreateDeviceEx on OUR OWN small instance
+// therefore also catches the game's own calls -- unlike IDirect3DDevice9 itself,
+// whose Present can differ by device type (software vs. hardware), which is why
+// the device hooked for Present is the game's REAL one, captured here, rather
+// than a NULLREF dummy (the same class of assumption that broke D3D12 detection
+// under DXGI; see the DXGI section below for that bug and its fix).
+//
+// Vtable slots below IUnknown's 0-2 (confirmed independently, e.g. Mumble's
+// overlay/d3d9.cpp): IDirect3D9::CreateDevice = 16; IDirect3D9Ex inherits that and
+// adds GetAdapterModeCountEx(17), EnumAdapterModesEx(18), GetAdapterDisplayModeEx(19),
+// CreateDeviceEx(20). IDirect3DDevice9::Present = 17; IDirect3DDevice9Ex::PresentEx = 121.
 
-HRESULT(WINAPI* o_D3D9_Present)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*) = nullptr;
-HRESULT WINAPI h_D3D9_Present(IDirect3DDevice9* self, const RECT* a, const RECT* b, HWND c, const RGNDATA* d) {
-    PresentScope scope(SRC_D3D9);
-    return o_D3D9_Present(self, a, b, c, d);
+constexpr int kD3D9Slots = 4;
+
+using D3D9PresentFn   = HRESULT(WINAPI*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+using D3D9PresentExFn = HRESULT(WINAPI*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+
+struct D3D9PresentSlot   { void* target = nullptr; D3D9PresentFn   orig = nullptr; };
+struct D3D9PresentExSlot { void* target = nullptr; D3D9PresentExFn orig = nullptr; };
+D3D9PresentSlot   g_d3d9PresentSlots[kD3D9Slots];
+D3D9PresentExSlot g_d3d9PresentExSlots[kD3D9Slots];
+
+template <int N>
+HRESULT WINAPI h_D3D9Present(IDirect3DDevice9* self, const RECT* a, const RECT* b, HWND c, const RGNDATA* d) {
+    const D3D9PresentFn orig = g_d3d9PresentSlots[N].orig;
+    PresentScope scope(SRC_D3D9, self);
+    return orig(self, a, b, c, d);
 }
 
-HRESULT(WINAPI* o_D3D9Ex_Present)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*) = nullptr;
-HRESULT WINAPI h_D3D9Ex_Present(IDirect3DDevice9Ex* self, const RECT* a, const RECT* b, HWND c, const RGNDATA* d) {
-    PresentScope scope(SRC_D3D9);
-    return o_D3D9Ex_Present(self, a, b, c, d);
+template <int N>
+HRESULT WINAPI h_D3D9PresentEx(IDirect3DDevice9Ex* self, const RECT* a, const RECT* b, HWND c, const RGNDATA* d, DWORD flags) {
+    const D3D9PresentExFn orig = g_d3d9PresentExSlots[N].orig;
+    PresentScope scope(SRC_D3D9, self);
+    return orig(self, a, b, c, d, flags);
 }
 
-HRESULT(WINAPI* o_D3D9Ex_PresentEx)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD) = nullptr;
-HRESULT WINAPI h_D3D9Ex_PresentEx(IDirect3DDevice9Ex* self, const RECT* a, const RECT* b, HWND c, const RGNDATA* d, DWORD flags) {
-    PresentScope scope(SRC_D3D9);
-    return o_D3D9Ex_PresentEx(self, a, b, c, d, flags);
+const D3D9PresentFn kD3D9PresentDetours[kD3D9Slots] = {
+    h_D3D9Present<0>, h_D3D9Present<1>, h_D3D9Present<2>, h_D3D9Present<3>};
+const D3D9PresentExFn kD3D9PresentExDetours[kD3D9Slots] = {
+    h_D3D9PresentEx<0>, h_D3D9PresentEx<1>, h_D3D9PresentEx<2>, h_D3D9PresentEx<3>};
+
+bool HookD3D9Present(void* target) {
+    if (!target) return false;
+    for (const D3D9PresentSlot& s : g_d3d9PresentSlots)
+        if (s.target == target) return true; // already hooked
+    for (int i = 0; i < kD3D9Slots; ++i) {
+        if (g_d3d9PresentSlots[i].target) continue;
+        g_d3d9PresentSlots[i].target = target;
+        if (InstallHook("IDirect3DDevice9::Present", target, reinterpret_cast<void*>(kD3D9PresentDetours[i]),
+                        reinterpret_cast<void**>(&g_d3d9PresentSlots[i].orig)))
+            return true;
+        g_d3d9PresentSlots[i] = D3D9PresentSlot();
+        return false;
+    }
+    Log("D3D9: no free Present slot for %p", target);
+    return false;
+}
+
+bool HookD3D9PresentEx(void* target) {
+    if (!target) return false;
+    for (const D3D9PresentExSlot& s : g_d3d9PresentExSlots)
+        if (s.target == target) return true;
+    for (int i = 0; i < kD3D9Slots; ++i) {
+        if (g_d3d9PresentExSlots[i].target) continue;
+        g_d3d9PresentExSlots[i].target = target;
+        if (InstallHook("IDirect3DDevice9Ex::PresentEx", target, reinterpret_cast<void*>(kD3D9PresentExDetours[i]),
+                        reinterpret_cast<void**>(&g_d3d9PresentExSlots[i].orig)))
+            return true;
+        g_d3d9PresentExSlots[i] = D3D9PresentExSlot();
+        return false;
+    }
+    Log("D3D9: no free PresentEx slot for %p", target);
+    return false;
+}
+
+void HookD3D9DeviceObject(IDirect3DDevice9* dev) {
+    void** vt = *reinterpret_cast<void***>(dev);
+    HookD3D9Present(vt[17]);
+}
+
+using D3D9CreateDeviceFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                            D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+D3D9CreateDeviceFn o_D3D9CreateDevice = nullptr;
+HRESULT WINAPI h_D3D9CreateDevice(IDirect3D9* self, UINT adapter, D3DDEVTYPE type, HWND hfw, DWORD flags,
+                                  D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
+    const HRESULT hr = o_D3D9CreateDevice(self, adapter, type, hfw, flags, pp, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        HookD3D9DeviceObject(*out);
+        Log("D3D9: game created a device (type %d), its Present was hooked", static_cast<int>(type));
+    }
+    return hr;
+}
+
+using D3D9CreateDeviceExFn = HRESULT(WINAPI*)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                              D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*, IDirect3DDevice9Ex**);
+D3D9CreateDeviceExFn o_D3D9CreateDeviceEx = nullptr;
+HRESULT WINAPI h_D3D9CreateDeviceEx(IDirect3D9Ex* self, UINT adapter, D3DDEVTYPE type, HWND hfw, DWORD flags,
+                                    D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* fsMode, IDirect3DDevice9Ex** out) {
+    const HRESULT hr = o_D3D9CreateDeviceEx(self, adapter, type, hfw, flags, pp, fsMode, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        HookD3D9DeviceObject(*out); // IDirect3DDevice9Ex inherits Present at the same slot 17
+        void** vt = *reinterpret_cast<void***>(*out);
+        HookD3D9PresentEx(vt[121]);
+        Log("D3D9: game created a device (Ex, type %d), its Present/PresentEx were hooked", static_cast<int>(type));
+    }
+    return hr;
 }
 
 bool InstallD3D9() {
     HMODULE m = GetModuleHandleW(L"d3d9.dll");
     if (!m) return false;
-    HWND hw = CreateDummyWindow();
-    if (!hw) {
-        Log("D3D9: dummy window creation failed (%lu)", GetLastError());
-        return false;
-    }
-
-    D3DPRESENT_PARAMETERS pp = {};
-    pp.Windowed         = TRUE;
-    pp.SwapEffect       = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferFormat = D3DFMT_UNKNOWN;
-    pp.hDeviceWindow    = hw;
-
-    const DWORD flags = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_DISABLE_DRIVER_MANAGEMENT;
     bool ok = false;
 
     using PFN_Create9   = IDirect3D9* (WINAPI*)(UINT);
@@ -327,17 +470,10 @@ bool InstallD3D9() {
 
     if (auto create9 = reinterpret_cast<PFN_Create9>(ExportOf(m, "Direct3DCreate9"))) {
         if (IDirect3D9* d3d = create9(D3D_SDK_VERSION)) {
-            IDirect3DDevice9* dev = nullptr;
-            const HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_NULLREF, hw, flags, &pp, &dev);
-            if (SUCCEEDED(hr) && dev) {
-                void** vt = *reinterpret_cast<void***>(dev);
-                ok |= InstallHook("IDirect3DDevice9::Present", vt[17],
-                                  reinterpret_cast<void*>(&h_D3D9_Present),
-                                  reinterpret_cast<void**>(&o_D3D9_Present));
-                dev->Release();
-            } else {
-                Log("D3D9: CreateDevice(NULLREF) failed 0x%08lX", static_cast<unsigned long>(hr));
-            }
+            void** vt = *reinterpret_cast<void***>(d3d);
+            ok |= InstallHook("IDirect3D9::CreateDevice", vt[16],
+                              reinterpret_cast<void*>(&h_D3D9CreateDevice),
+                              reinterpret_cast<void**>(&o_D3D9CreateDevice));
             d3d->Release();
         }
     }
@@ -345,49 +481,255 @@ bool InstallD3D9() {
     if (auto create9ex = reinterpret_cast<PFN_Create9Ex>(ExportOf(m, "Direct3DCreate9Ex"))) {
         IDirect3D9Ex* d3dex = nullptr;
         if (SUCCEEDED(create9ex(D3D_SDK_VERSION, &d3dex)) && d3dex) {
-            IDirect3DDevice9Ex* dev = nullptr;
-            const HRESULT hr = d3dex->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_NULLREF, hw, flags, &pp, nullptr, &dev);
-            if (SUCCEEDED(hr) && dev) {
-                void** vt = *reinterpret_cast<void***>(dev);
-                ok |= InstallHook("IDirect3DDevice9Ex::Present", vt[17],
-                                  reinterpret_cast<void*>(&h_D3D9Ex_Present),
-                                  reinterpret_cast<void**>(&o_D3D9Ex_Present));
-                ok |= InstallHook("IDirect3DDevice9Ex::PresentEx", vt[121],
-                                  reinterpret_cast<void*>(&h_D3D9Ex_PresentEx),
-                                  reinterpret_cast<void**>(&o_D3D9Ex_PresentEx));
-                dev->Release();
-            } else {
-                Log("D3D9Ex: CreateDeviceEx(NULLREF) failed 0x%08lX", static_cast<unsigned long>(hr));
-            }
+            void** vt = *reinterpret_cast<void***>(d3dex);
+            ok |= InstallHook("IDirect3D9Ex::CreateDeviceEx", vt[20],
+                              reinterpret_cast<void*>(&h_D3D9CreateDeviceEx),
+                              reinterpret_cast<void**>(&o_D3D9CreateDeviceEx));
             d3dex->Release();
         }
     }
-
-    DestroyWindow(hw);
     return ok;
 }
 
 // ---- DXGI (Direct3D 10 / 11 / 12) ------------------------------------------
+// A hook on a dummy swap chain only works if the game's real swap chain runs the
+// same code, which is not guaranteed (D3D12 in particular). So there are two routes
+// feeding the same present hooks:
+//   1. factory hooks capture every swap chain the game creates, together with its
+//      device (which tells us exactly whether it is D3D10, D3D11 or D3D12), and
+//      hook that real object's own Present / Present1;
+//   2. a dummy swap chain provides the shared code for swap chains created before
+//      the factory hooks were in place.
+// Every distinct Present address gets its own detour "slot" with its own trampoline.
 
-HRESULT(WINAPI* o_DXGI_Present)(IDXGISwapChain*, UINT, UINT) = nullptr;
-HRESULT WINAPI h_DXGI_Present(IDXGISwapChain* self, UINT sync, UINT flags) {
-    if (flags & DXGI_PRESENT_TEST) return o_DXGI_Present(self, sync, flags); // not a real frame
-    PresentScope scope(SRC_DXGI);
-    return o_DXGI_Present(self, sync, flags);
+constexpr int kSlots = 6;
+
+using PresentFn  = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+
+struct PresentSlot  { void* target = nullptr; PresentFn  orig = nullptr; };
+struct Present1Slot { void* target = nullptr; Present1Fn orig = nullptr; };
+PresentSlot  g_presentSlots[kSlots];
+Present1Slot g_present1Slots[kSlots];
+
+template <int N>
+HRESULT WINAPI h_DxgiPresent(IDXGISwapChain* self, UINT sync, UINT flags) {
+    const PresentFn orig = g_presentSlots[N].orig;
+    if (flags & DXGI_PRESENT_TEST) return orig(self, sync, flags); // not a real frame
+    PresentScope scope(SRC_DXGI, self);
+    return orig(self, sync, flags);
 }
 
-HRESULT(WINAPI* o_DXGI_Present1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) = nullptr;
-HRESULT WINAPI h_DXGI_Present1(IDXGISwapChain1* self, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
-    if (flags & DXGI_PRESENT_TEST) return o_DXGI_Present1(self, sync, flags, p);
-    PresentScope scope(SRC_DXGI);
-    return o_DXGI_Present1(self, sync, flags, p);
+template <int N>
+HRESULT WINAPI h_DxgiPresent1(IDXGISwapChain1* self, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
+    const Present1Fn orig = g_present1Slots[N].orig;
+    if (flags & DXGI_PRESENT_TEST) return orig(self, sync, flags, p);
+    PresentScope scope(SRC_DXGI, self);
+    return orig(self, sync, flags, p);
 }
+
+const PresentFn kPresentDetours[kSlots] = {
+    h_DxgiPresent<0>, h_DxgiPresent<1>, h_DxgiPresent<2>,
+    h_DxgiPresent<3>, h_DxgiPresent<4>, h_DxgiPresent<5>};
+const Present1Fn kPresent1Detours[kSlots] = {
+    h_DxgiPresent1<0>, h_DxgiPresent1<1>, h_DxgiPresent1<2>,
+    h_DxgiPresent1<3>, h_DxgiPresent1<4>, h_DxgiPresent1<5>};
+
+bool HookDxgiPresent(void* target) {
+    if (!target) return false;
+    for (const PresentSlot& s : g_presentSlots)
+        if (s.target == target) return true; // already hooked
+    for (int i = 0; i < kSlots; ++i) {
+        if (g_presentSlots[i].target) continue;
+        g_presentSlots[i].target = target;
+        if (InstallHook("IDXGISwapChain::Present", target, reinterpret_cast<void*>(kPresentDetours[i]),
+                        reinterpret_cast<void**>(&g_presentSlots[i].orig)))
+            return true;
+        g_presentSlots[i] = PresentSlot();
+        return false;
+    }
+    Log("DXGI: no free Present slot for %p", target);
+    return false;
+}
+
+bool HookDxgiPresent1(void* target) {
+    if (!target) return false;
+    for (const Present1Slot& s : g_present1Slots)
+        if (s.target == target) return true;
+    for (int i = 0; i < kSlots; ++i) {
+        if (g_present1Slots[i].target) continue;
+        g_present1Slots[i].target = target;
+        if (InstallHook("IDXGISwapChain1::Present1", target, reinterpret_cast<void*>(kPresent1Detours[i]),
+                        reinterpret_cast<void**>(&g_present1Slots[i].orig)))
+            return true;
+        g_present1Slots[i] = Present1Slot();
+        return false;
+    }
+    Log("DXGI: no free Present1 slot for %p", target);
+    return false;
+}
+
+void HookSwapChainObject(IDXGISwapChain* sc) {
+    void** vt = *reinterpret_cast<void***>(sc);
+    HookDxgiPresent(vt[8]);
+    IDXGISwapChain1* sc1 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
+        void** vt1 = *reinterpret_cast<void***>(sc1);
+        HookDxgiPresent1(vt1[22]);
+        sc1->Release();
+    }
+}
+
+// ---- real swap chains, captured at creation ----
+
+std::atomic<int> g_dxgiApi{0}; // 10 / 11 / 12 once a real swap chain has been seen
+int DxgiApiVersion() { return g_dxgiApi.load(); }
+thread_local bool t_creatingDummy = false;
+bool g_realSwapChain = false; // a swap chain created by the game was captured (worker thread only)
+
+struct PendingSwapChain { IDXGISwapChain* sc; IUnknown* dev; };
+constexpr int kPendingMax = 16;
+PendingSwapChain g_pending[kPendingMax];
+int              g_pendingCount = 0;
+SRWLOCK          g_pendingLock  = SRWLOCK_INIT;
+
+// Runs on the game's thread inside CreateSwapChain*: no allocation, no logging,
+// no hooking. The worker thread does the real work.
+void QueueSwapChain(IUnknown* created, IUnknown* device) {
+    if (!created || t_creatingDummy) return;
+    IDXGISwapChain* real = nullptr;
+    if (FAILED(created->QueryInterface(__uuidof(IDXGISwapChain), reinterpret_cast<void**>(&real))) || !real) return;
+    if (device) device->AddRef();
+    bool queued = false;
+    AcquireSRWLockExclusive(&g_pendingLock);
+    if (g_pendingCount < kPendingMax) {
+        g_pending[g_pendingCount].sc  = real;
+        g_pending[g_pendingCount].dev = device;
+        ++g_pendingCount;
+        queued = true;
+    }
+    ReleaseSRWLockExclusive(&g_pendingLock);
+    if (!queued) {
+        real->Release();
+        if (device) device->Release();
+    }
+}
+
+// IIDs spelled out so no D3D12 header is needed.
+const GUID kIID_D3D12CommandQueue = {0x0ec870a6, 0x5d7e, 0x4c22, {0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed}};
+const GUID kIID_D3D11Device       = {0xdb6f6ddb, 0xac77, 0x4e88, {0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40}};
+const GUID kIID_D3D10Device       = {0x9b7e4c0f, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
+
+int ClassifyDevice(IUnknown* dev) {
+    if (!dev) return 0;
+    void* p = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(kIID_D3D12CommandQueue, &p)) && p) { static_cast<IUnknown*>(p)->Release(); return 12; }
+    if (SUCCEEDED(dev->QueryInterface(kIID_D3D11Device, &p)) && p)       { static_cast<IUnknown*>(p)->Release(); return 11; }
+    if (SUCCEEDED(dev->QueryInterface(kIID_D3D10Device, &p)) && p)       { static_cast<IUnknown*>(p)->Release(); return 10; }
+    return 0;
+}
+
+void ProcessPendingSwapChains() {
+    PendingSwapChain local[kPendingMax];
+    int n = 0;
+    AcquireSRWLockExclusive(&g_pendingLock);
+    n = g_pendingCount;
+    for (int i = 0; i < n; ++i) local[i] = g_pending[i];
+    g_pendingCount = 0;
+    ReleaseSRWLockExclusive(&g_pendingLock);
+
+    for (int i = 0; i < n; ++i) {
+        const int api = ClassifyDevice(local[i].dev);
+        if (api) g_dxgiApi = api;
+        HookSwapChainObject(local[i].sc);
+        g_realSwapChain = true;
+        Log("DXGI: game created a swap chain (device: %s), its Present was hooked",
+            api == 12 ? "Direct3D 12" : api == 11 ? "Direct3D 11" : api == 10 ? "Direct3D 10" : "unknown");
+        local[i].sc->Release();
+        if (local[i].dev) local[i].dev->Release();
+    }
+}
+
+// ---- factory hooks ----
+
+HRESULT(WINAPI* o_CreateSwapChain)(void*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**) = nullptr;
+HRESULT WINAPI h_CreateSwapChain(void* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out) {
+    const HRESULT hr = o_CreateSwapChain(self, dev, desc, out);
+    if (SUCCEEDED(hr) && out && *out) QueueSwapChain(*out, dev);
+    return hr;
+}
+
+HRESULT(WINAPI* o_CreateSwapChainForHwnd)(void*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) = nullptr;
+HRESULT WINAPI h_CreateSwapChainForHwnd(void* self, IUnknown* dev, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* d,
+                                        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* output,
+                                        IDXGISwapChain1** out) {
+    const HRESULT hr = o_CreateSwapChainForHwnd(self, dev, hwnd, d, fs, output, out);
+    if (SUCCEEDED(hr) && out && *out) QueueSwapChain(*out, dev);
+    return hr;
+}
+
+HRESULT(WINAPI* o_CreateSwapChainForCoreWindow)(void*, IUnknown*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
+                                                IDXGIOutput*, IDXGISwapChain1**) = nullptr;
+HRESULT WINAPI h_CreateSwapChainForCoreWindow(void* self, IUnknown* dev, IUnknown* window,
+                                              const DXGI_SWAP_CHAIN_DESC1* d, IDXGIOutput* output,
+                                              IDXGISwapChain1** out) {
+    const HRESULT hr = o_CreateSwapChainForCoreWindow(self, dev, window, d, output, out);
+    if (SUCCEEDED(hr) && out && *out) QueueSwapChain(*out, dev);
+    return hr;
+}
+
+HRESULT(WINAPI* o_CreateSwapChainForComposition)(void*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
+                                                 IDXGIOutput*, IDXGISwapChain1**) = nullptr;
+HRESULT WINAPI h_CreateSwapChainForComposition(void* self, IUnknown* dev, const DXGI_SWAP_CHAIN_DESC1* d,
+                                               IDXGIOutput* output, IDXGISwapChain1** out) {
+    const HRESULT hr = o_CreateSwapChainForComposition(self, dev, d, output, out);
+    if (SUCCEEDED(hr) && out && *out) QueueSwapChain(*out, dev);
+    return hr;
+}
+
+bool InstallDXGIFactoryHooks(HMODULE dxgi) {
+    using PFN_CreateFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+    auto create = reinterpret_cast<PFN_CreateFactory1>(ExportOf(dxgi, "CreateDXGIFactory1"));
+    if (!create) {
+        Log("DXGI: CreateDXGIFactory1 not found");
+        return false;
+    }
+    IDXGIFactory1* f1 = nullptr;
+    if (FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f1))) || !f1) {
+        Log("DXGI: CreateDXGIFactory1 failed");
+        return false;
+    }
+    bool ok = false;
+    void** vt = *reinterpret_cast<void***>(f1);
+    ok |= InstallHook("IDXGIFactory::CreateSwapChain", vt[10],
+                      reinterpret_cast<void*>(&h_CreateSwapChain), reinterpret_cast<void**>(&o_CreateSwapChain));
+
+    IDXGIFactory2* f2 = nullptr;
+    if (SUCCEEDED(f1->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&f2))) && f2) {
+        void** vt2 = *reinterpret_cast<void***>(f2);
+        ok |= InstallHook("IDXGIFactory2::CreateSwapChainForHwnd", vt2[15],
+                          reinterpret_cast<void*>(&h_CreateSwapChainForHwnd),
+                          reinterpret_cast<void**>(&o_CreateSwapChainForHwnd));
+        ok |= InstallHook("IDXGIFactory2::CreateSwapChainForCoreWindow", vt2[16],
+                          reinterpret_cast<void*>(&h_CreateSwapChainForCoreWindow),
+                          reinterpret_cast<void**>(&o_CreateSwapChainForCoreWindow));
+        ok |= InstallHook("IDXGIFactory2::CreateSwapChainForComposition", vt2[24],
+                          reinterpret_cast<void*>(&h_CreateSwapChainForComposition),
+                          reinterpret_cast<void**>(&o_CreateSwapChainForComposition));
+        f2->Release();
+    }
+    f1->Release();
+    return ok;
+}
+
+// ---- dummy swap chain (covers swap chains created before the hooks) ----
 
 using PFN_CreateDeviceAndSwapChain = HRESULT(WINAPI*)(
     IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
     const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 
-bool InstallDXGI() {
+bool InstallDXGIDummy() {
     HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
     if (!d3d11) {
         Log("DXGI: d3d11.dll could not be loaded (%lu)", GetLastError());
@@ -423,6 +765,7 @@ bool InstallDXGI() {
     ID3D11Device*        dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     HRESULT              hr  = E_FAIL;
+    t_creatingDummy = true; // keep our own dummy out of the "game swap chain" queue
     for (D3D_DRIVER_TYPE t : types) {
         D3D_FEATURE_LEVEL fl;
         sc = nullptr; dev = nullptr; ctx = nullptr;
@@ -432,22 +775,13 @@ bool InstallDXGI() {
         if (ctx) { ctx->Release(); ctx = nullptr; }
         if (dev) { dev->Release(); dev = nullptr; }
     }
+    t_creatingDummy = false;
 
     bool ok = false;
     if (sc) {
-        void** vt = *reinterpret_cast<void***>(sc);
-        ok |= InstallHook("IDXGISwapChain::Present", vt[8],
-                          reinterpret_cast<void*>(&h_DXGI_Present),
-                          reinterpret_cast<void**>(&o_DXGI_Present));
-
-        IDXGISwapChain1* sc1 = nullptr;
-        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
-            void** vt1 = *reinterpret_cast<void***>(sc1);
-            ok |= InstallHook("IDXGISwapChain1::Present1", vt1[22],
-                              reinterpret_cast<void*>(&h_DXGI_Present1),
-                              reinterpret_cast<void**>(&o_DXGI_Present1));
-            sc1->Release();
-        }
+        HookSwapChainObject(sc);
+        for (const PresentSlot& slot : g_presentSlots)
+            if (slot.target) ok = true;
         sc->Release();
     } else {
         Log("DXGI: dummy swap chain creation failed 0x%08lX", static_cast<unsigned long>(hr));
@@ -458,17 +792,87 @@ bool InstallDXGI() {
     return ok;
 }
 
+// ReShade, OptiScaler and similar tools sit between the game and DXGI and hook
+// device creation. A throwaway device of ours is then treated as a real one; with
+// OptiScaler that crashed the process on the game's first frame. So: detect them.
+std::wstring DetectGraphicsWrapper() {
+    wchar_t win[MAX_PATH] = {}, exe[MAX_PATH * 2] = {};
+    const UINT winLen = GetWindowsDirectoryW(win, MAX_PATH);
+    GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+    std::wstring dir(exe);
+    const size_t slash = dir.find_last_of(L"\\/");
+    dir.resize(slash == std::wstring::npos ? 0 : slash + 1);
+
+    HMODULE mods[1024];
+    DWORD need = 0;
+    if (winLen && EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) {
+        const size_t count = std::min<size_t>(need / sizeof(HMODULE), 1024);
+        for (size_t i = 0; i < count; ++i) {
+            wchar_t path[MAX_PATH * 2];
+            const DWORD len = GetModuleFileNameW(mods[i], path, MAX_PATH * 2);
+            if (len == 0 || len >= MAX_PATH * 2) continue;
+            const wchar_t* name = path + len;
+            while (name > path && name[-1] != L'\\' && name[-1] != L'/') --name;
+            std::wstring low(name);
+            for (wchar_t& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+            if (low.find(L"reshade") != std::wstring::npos) return L"ReShade";
+            if (low.find(L"optiscaler") != std::wstring::npos) return L"OptiScaler";
+            const bool graphicsName = low == L"dxgi.dll" || low == L"d3d9.dll" || low == L"d3d10.dll" ||
+                                      low == L"d3d11.dll" || low == L"d3d12.dll" || low == L"opengl32.dll";
+            if (graphicsName && _wcsnicmp(path, win, winLen) != 0) {
+                if (GetFileAttributesW((dir + L"OptiScaler.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return L"OptiScaler (" + low + L")";
+                if (GetFileAttributesW((dir + L"ReShade.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return L"ReShade (" + low + L")";
+                return L"wrapper " + low;
+            }
+        }
+    }
+    // Renamed installs (winmm.dll, version.dll, ...) still leave their config behind.
+    if (GetFileAttributesW((dir + L"OptiScaler.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return L"OptiScaler";
+    if (GetFileAttributesW((dir + L"ReShade.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return L"ReShade";
+    return L"";
+}
+
+std::wstring g_wrapper;          // empty = none detected (worker thread only)
+
+// Late fallback for games that made their swap chain before the factory hooks went
+// in: only after 15 s with no frames, and never next to a wrapper.
+void MaybeInstallDummy(ULONGLONG sinceStartMs, bool dxgiHooked) {
+    static bool decided = false;
+    if (decided || !dxgiHooked || sinceStartMs < 15000 || !g_fpsOn.load()) return;
+    decided = true;
+    // OpenGL frames alone do not count as "detected": they can come from a layer
+    // underneath a D3D renderer whose own Present is still unhooked.
+    const int counted = g_srcPublished.load();
+    if (g_realSwapChain || (counted != SRC_NONE && counted != SRC_GL) || g_cfg.dummyMode == 0) return;
+    g_wrapper = DetectGraphicsWrapper();
+    if (!g_wrapper.empty() && g_cfg.dummyMode == 1) {
+        Log("DXGI: no frames yet, but not creating a dummy swap chain next to %ls", g_wrapper.c_str());
+        return;
+    }
+    Log("DXGI: no DXGI frames after 15 s, trying a dummy swap chain");
+    InstallDXGIDummy();
+}
+
+bool InstallDXGI() {
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi) return false;
+    // Factory hooks first: they catch the game's own swap chain at creation.
+    g_wrapper = DetectGraphicsWrapper();
+    if (!g_wrapper.empty()) Log("COMPAT: detected %ls; no dummy device will be created", g_wrapper.c_str());
+    return InstallDXGIFactoryHooks(dxgi);
+}
+
 // ---- OpenGL -----------------------------------------------------------------
 
 BOOL(WINAPI* o_wglSwapBuffers)(HDC) = nullptr;
 BOOL WINAPI h_wglSwapBuffers(HDC dc) {
-    PresentScope scope(SRC_GL);
+    PresentScope scope(SRC_GL, dc);
     return o_wglSwapBuffers(dc);
 }
 
 BOOL(WINAPI* o_SwapBuffers)(HDC) = nullptr;
 BOOL WINAPI h_SwapBuffers(HDC dc) {
-    PresentScope scope(SRC_GL);
+    PresentScope scope(SRC_GL, dc);
     return o_SwapBuffers(dc);
 }
 
@@ -499,13 +903,13 @@ PFN_vkQueuePresent               o_vkQueuePresent_Export = nullptr;
 std::atomic<PFN_vkQueuePresent>  g_vkPresentReal{nullptr};
 
 int32_t WINAPI h_vkQueuePresent_Export(void* queue, const void* info) {
-    PresentScope scope(SRC_VK);
+    PresentScope scope(SRC_VK, queue);
     return o_vkQueuePresent_Export(queue, info);
 }
 
 // Handed out to the game when it looks the function up by name.
 int32_t WINAPI h_vkQueuePresent_GPA(void* queue, const void* info) {
-    PresentScope scope(SRC_VK);
+    PresentScope scope(SRC_VK, queue);
     return g_vkPresentReal.load()(queue, info);
 }
 
@@ -548,10 +952,14 @@ bool InstallVK() {
 // ---- install scheduling -------------------------------------------------------
 
 struct ApiSlot {
-    bool       done = false;
+    const wchar_t* label = L"";
+    bool       done  = false;
+    bool       ok    = false; // hooks actually installed
     int        tries = 0;
-    ULONGLONG  next = 0;
+    ULONGLONG  next  = 0;
 };
+
+ApiSlot g_slotD3D9{L"D3D9"}, g_slotDXGI{L"DXGI"}, g_slotGL{L"OpenGL"}, g_slotVK{L"Vulkan"};
 
 template <class IsLoaded, class Install>
 void TryInstall(ApiSlot& s, ULONGLONG now, const char* name, IsLoaded isLoaded, Install install) {
@@ -559,6 +967,7 @@ void TryInstall(ApiSlot& s, ULONGLONG now, const char* name, IsLoaded isLoaded, 
     Log("%s: module present, installing hooks", name);
     if (install()) {
         s.done = true;
+        s.ok   = true;
     } else {
         s.next = now + 2000;
         if (++s.tries >= 3) {
@@ -571,16 +980,37 @@ void TryInstall(ApiSlot& s, ULONGLONG now, const char* name, IsLoaded isLoaded, 
 bool Loaded(const wchar_t* dll) { return GetModuleHandleW(dll) != nullptr; }
 
 void TryInstallHooks(ULONGLONG now) {
-    static ApiSlot d3d9, dxgi, gl, vk;
-    TryInstall(d3d9, now, "D3D9", [] { return Loaded(L"d3d9.dll"); }, InstallD3D9);
-    TryInstall(dxgi, now, "DXGI",
+    TryInstall(g_slotD3D9, now, "D3D9", [] { return Loaded(L"d3d9.dll"); }, InstallD3D9);
+    TryInstall(g_slotDXGI, now, "DXGI",
                [] {
                    return Loaded(L"dxgi.dll") && (Loaded(L"d3d11.dll") || Loaded(L"d3d12.dll") ||
                                                   Loaded(L"d3d10core.dll") || Loaded(L"d3d10.dll"));
                },
                InstallDXGI);
-    TryInstall(gl, now, "OpenGL", [] { return Loaded(L"opengl32.dll"); }, InstallGL);
-    TryInstall(vk, now, "Vulkan", [] { return Loaded(L"vulkan-1.dll"); }, InstallVK);
+    TryInstall(g_slotGL, now, "OpenGL", [] { return Loaded(L"opengl32.dll"); }, InstallGL);
+    TryInstall(g_slotVK, now, "Vulkan", [] { return Loaded(L"vulkan-1.dll"); }, InstallVK);
+}
+
+// Which APIs have hooks in place, e.g. "DXGI, Vulkan" (shown on the overlay).
+std::wstring HookedSummary() {
+    std::wstring out;
+    for (const ApiSlot* s : {&g_slotD3D9, &g_slotDXGI, &g_slotGL, &g_slotVK}) {
+        if (!s->ok) continue;
+        if (!out.empty()) out += L", ";
+        out += s->label;
+    }
+    return out.empty() ? L"none yet" : out;
+}
+
+// Best guess from the DLLs the game has loaded; only used until real frames arrive.
+const wchar_t* LoadedApiGuess() {
+    if (Loaded(L"d3d12.dll"))    return L"Direct3D 12";
+    if (Loaded(L"vulkan-1.dll")) return L"Vulkan";
+    if (Loaded(L"d3d11.dll"))    return L"Direct3D 11";
+    if (Loaded(L"d3d10core.dll") || Loaded(L"d3d10.dll")) return L"Direct3D 10";
+    if (Loaded(L"d3d9.dll"))     return L"Direct3D 9";
+    if (Loaded(L"opengl32.dll")) return L"OpenGL";
+    return L"unknown";
 }
 
 // ===========================================================================
@@ -695,22 +1125,68 @@ void PrefetchGameModules() {
     Log("UM: prefetched %d/%d game modules (%llu MB)", ok, total, bytes / (1024ull * 1024ull));
 }
 
+std::atomic<unsigned long long> g_umLockedMB{0}; // shown on the overlay
+
+// Brings the game's committed private memory (heaps, engine allocations) back into
+// RAM if Windows paged or trimmed it. Bounded by a byte cap and a time budget.
+void WarmPrivateMemory(ULONGLONG capBytes) {
+    if (!g_api.Prefetch || capBytes == 0) return;
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    const BYTE* addr = static_cast<const BYTE*>(si.lpMinimumApplicationAddress);
+    const BYTE* last = static_cast<const BYTE*>(si.lpMaximumApplicationAddress);
+    HANDLE proc = GetCurrentProcess();
+    const ULONGLONG t0 = GetTickCount64();
+    ULONGLONG warmed = 0;
+    int regions = 0, accepted = 0;
+
+    while (addr < last && warmed < capBytes && GetTickCount64() - t0 < 1500) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(addr, &mbi, sizeof(mbi))) break;
+        const BYTE* next = static_cast<const BYTE*>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= addr) break;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect != 0 &&
+            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            SIZE_T len = mbi.RegionSize;
+            if (warmed + len > capBytes) len = static_cast<SIZE_T>(capBytes - warmed);
+            MemRange r = {mbi.BaseAddress, len};
+            ++regions;
+            if (g_api.Prefetch(proc, 1, &r, 0)) {
+                ++accepted;
+                warmed += len;
+            }
+        }
+        addr = next;
+    }
+    Log("UM: warmed %llu MB of private memory (%d of %d regions accepted, %llu ms)",
+        warmed >> 20, accepted, regions, static_cast<unsigned long long>(GetTickCount64() - t0));
+}
+
 void ApplyUnifiedMemory(bool on) {
     HANDLE p = GetCurrentProcess();
     if (on) {
-        if (g_cfg.wsMinMB > 0) {
+        MEMORYSTATUSEX ms = {};
+        ms.dwLength = sizeof(ms);
+        GlobalMemoryStatusEx(&ms);
+
+        if (g_cfg.lockWorkingSet) {
             EnableIncWorkingSetPrivilege();
             if (!g_umSaved.ws)
                 g_umSaved.ws = GetProcessWorkingSetSizeEx(p, &g_umSaved.wsMin, &g_umSaved.wsMax, &g_umSaved.wsFlags) != FALSE;
 
-            MEMORYSTATUSEX ms = {};
-            ms.dwLength = sizeof(ms);
-            GlobalMemoryStatusEx(&ms);
-            // Never reserve more than half of physical RAM, and stay inside what a 32-bit process can address.
-            ULONGLONG cap = ms.ullTotalPhys / 2;
+            // Never reserve more than half of physical RAM (or 8 GB), and stay inside what a 32-bit process can address.
             const ULONGLONG addrCap = static_cast<ULONGLONG>(~static_cast<SIZE_T>(0)) / 4;
+            ULONGLONG cap = ms.ullTotalPhys / 2;
+            if (cap > (8ull << 30)) cap = 8ull << 30;
             if (cap > addrCap) cap = addrCap;
-            ULONGLONG want = static_cast<ULONGLONG>(g_cfg.wsMinMB) * 1024ull * 1024ull;
+
+            ULONGLONG want = static_cast<ULONGLONG>(g_cfg.wsMinMB) << 20;
+            if (g_cfg.wsMinMB == 0) { // auto: protect what the game is using right now
+                PROCESS_MEMORY_COUNTERS pmc = {};
+                pmc.cb = sizeof(pmc);
+                if (GetProcessMemoryInfo(p, &pmc, sizeof(pmc))) want = pmc.WorkingSetSize;
+                if (want < (512ull << 20)) want = 512ull << 20;
+            }
             if (want > cap) want = cap;
             const SIZE_T maxWs = static_cast<SIZE_T>(std::min<ULONGLONG>(ms.ullTotalPhys, addrCap * 2));
 
@@ -718,7 +1194,9 @@ void ApplyUnifiedMemory(bool on) {
             for (int attempt = 0; attempt < 4 && want >= (16ull << 20); ++attempt) {
                 if (SetProcessWorkingSetSizeEx(p, static_cast<SIZE_T>(want), maxWs,
                                                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-                    Log("UM: working set minimum locked at %llu MB", want >> 20);
+                    Log("UM: working set minimum locked at %llu MB%s (physical RAM %llu MB, %llu MB free)", want >> 20,
+                        g_cfg.wsMinMB == 0 ? " (auto)" : "", ms.ullTotalPhys >> 20, ms.ullAvailPhys >> 20);
+                    g_umLockedMB = want >> 20;
                     done = true;
                     break;
                 }
@@ -748,6 +1226,13 @@ void ApplyUnifiedMemory(bool on) {
         }
 
         if (g_cfg.prefetch) PrefetchGameModules();
+
+        if (g_cfg.warmPrivateMB > 0) {
+            // Also never warm more than a quarter of the RAM that is free right now.
+            ULONGLONG cap = static_cast<ULONGLONG>(g_cfg.warmPrivateMB) << 20;
+            if (cap > ms.ullAvailPhys / 4) cap = ms.ullAvailPhys / 4;
+            WarmPrivateMemory(cap);
+        }
         Log("UM: ON");
     } else {
         if (g_umSaved.ws) {
@@ -756,6 +1241,7 @@ void ApplyUnifiedMemory(bool on) {
             else
                 Log("UM: restoring working set failed (%lu)", GetLastError());
         }
+        g_umLockedMB = 0;
         if (g_umSaved.prio && g_api.SetProcInfo) {
             MemPriorityInfo old = {g_umSaved.prioValue};
             g_api.SetProcInfo(p, kProcessMemoryPriority, &old, sizeof(old));
@@ -794,7 +1280,7 @@ int PriorityRank(DWORD c) {
 struct CpuTopology {
     bool                       probed = false;
     size_t                     logicalCpus = 0;
-    um::L3Selection            l3;
+    um::CachePlan              plan;
     std::vector<unsigned long> fastCores;
 } g_topo;
 
@@ -860,33 +1346,77 @@ bool ReadL3Domains(std::vector<um::CacheEntry>& out) {
     return !out.empty();
 }
 
+// "GenuineIntel  Intel(R) Core(TM) ..." for the log. Informational only.
+std::string CpuDescription() {
+#ifdef UMASI_HAVE_CPUID
+    auto cpuid = [](unsigned leaf, unsigned r[4]) {
+#if defined(_MSC_VER)
+        int v[4];
+        __cpuid(v, static_cast<int>(leaf));
+        for (int i = 0; i < 4; ++i) r[i] = static_cast<unsigned>(v[i]);
+#else
+        __cpuid(leaf, r[0], r[1], r[2], r[3]);
+#endif
+    };
+    unsigned r[4] = {};
+    cpuid(0, r);
+    char vendor[13];
+    std::memcpy(vendor, &r[1], 4);
+    std::memcpy(vendor + 4, &r[3], 4);
+    std::memcpy(vendor + 8, &r[2], 4);
+    vendor[12] = 0;
+
+    char brand[49] = {};
+    unsigned maxExt[4] = {};
+    cpuid(0x80000000u, maxExt);
+    if (maxExt[0] >= 0x80000004u) {
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned b[4] = {};
+            cpuid(0x80000002u + i, b);
+            std::memcpy(brand + i * 16, b, 16);
+        }
+        brand[48] = 0;
+    }
+    std::string out = vendor;
+    out += "  ";
+    const char* b = brand;
+    while (*b == ' ') ++b;
+    out += b;
+    return out;
+#else
+    return "unknown";
+#endif
+}
+
 void ProbeTopology() {
     if (g_topo.probed) return;
     g_topo.probed = true;
 
     std::vector<um::CpuEntry> cpus;
     if (!ReadCpuSets(cpus)) {
+        g_topo.plan.reason = "CPU-set API needs Windows 10 or newer";
         Log("CPU: CPU-set information unavailable (needs Windows 10 or newer)");
         return;
     }
     g_topo.logicalCpus = cpus.size();
     g_topo.fastCores   = um::SelectFastestCores(cpus);
+    Log("CPU: %s", CpuDescription().c_str());
 
+    // The plan runs even without L3 data, so a hybrid CPU can still be steered.
     std::vector<um::CacheEntry> caches;
-    if (ReadL3Domains(caches)) {
-        g_topo.l3 = um::SelectLargeL3(caches, cpus, g_cfg.minL3AdvantagePct);
+    const bool haveL3 = ReadL3Domains(caches);
+    g_topo.plan = um::ChooseCachePlan(caches, cpus, g_cfg.minL3AdvantagePct,
+                                      static_cast<size_t>(g_cfg.minLogicalCpus),
+                                      g_cfg.pinEqualL3, g_cfg.pinFastCores);
+    if (haveL3)
         Log("CPU: %llu logical CPUs, %llu L3 domain(s), largest %llu MB, smallest %llu MB",
             static_cast<unsigned long long>(cpus.size()),
-            static_cast<unsigned long long>(g_topo.l3.domains),
-            g_topo.l3.maxBytes / (1024ull * 1024ull), g_topo.l3.minBytes / (1024ull * 1024ull));
-        if (g_topo.l3.asymmetric)
-            Log("CPU: large-L3 domain (3D V-Cache style) found: %llu logical CPUs",
-                static_cast<unsigned long long>(g_topo.l3.ids.size()));
-        else
-            Log("CPU: L3 domains are symmetric, nothing to steer (single-CCD X3D parts need nothing)");
-    } else {
-        Log("CPU: L3 topology unavailable");
-    }
+            static_cast<unsigned long long>(g_topo.plan.domains),
+            g_topo.plan.maxBytes / (1024ull * 1024ull), g_topo.plan.minBytes / (1024ull * 1024ull));
+    else
+        Log("CPU: %llu logical CPUs, L3 topology unavailable", static_cast<unsigned long long>(cpus.size()));
+    Log("CPU: cache plan: %s (%llu CPUs selected)", g_topo.plan.reason,
+        static_cast<unsigned long long>(g_topo.plan.ids.size()));
     if (!g_topo.fastCores.empty())
         Log("CPU: hybrid CPU, %llu fast-class logical CPUs",
             static_cast<unsigned long long>(g_topo.fastCores.size()));
@@ -899,9 +1429,13 @@ void RecomputeCpuSets() {
 
     const std::vector<unsigned long>* want = nullptr;
     const char* why = "";
-    if (g_cacheOn.load() && g_topo.l3.asymmetric && !g_topo.l3.ids.empty()) {
-        want = &g_topo.l3.ids;
-        why  = "large L3 / 3D V-Cache domain";
+    if (g_cacheOn.load() && g_topo.plan.kind != um::CacheKind::None && !g_topo.plan.ids.empty()) {
+        want = &g_topo.plan.ids;
+        switch (g_topo.plan.kind) {
+            case um::CacheKind::LargeL3:     why = "large L3 / 3D V-Cache domain"; break;
+            case um::CacheKind::EqualDomain: why = "one L3 domain (CCX/CCD)"; break;
+            default:                         why = "performance cores (hybrid CPU)"; break;
+        }
     } else if (g_latOn.load() && g_cfg.perfCores && !g_topo.fastCores.empty()) {
         want = &g_topo.fastCores;
         why  = "performance cores";
@@ -1011,8 +1545,14 @@ void SetCache(bool on) {
     RecomputeCpuSets();
 }
 
-// True when the machine has a distinct large-L3 domain to steer to.
-bool HasLargeL3() { return g_topo.l3.asymmetric && !g_topo.l3.ids.empty(); }
+// True when cache steering has a CPU group to steer to on this machine.
+bool HasCachePlan() { return g_topo.plan.kind != um::CacheKind::None && !g_topo.plan.ids.empty(); }
+
+std::wstring Widen(const char* a) {
+    std::wstring w;
+    for (; a && *a; ++a) w.push_back(static_cast<unsigned char>(*a));
+    return w;
+}
 
 // ===========================================================================
 // Overlay (runs entirely on the worker thread)
@@ -1123,7 +1663,30 @@ void RestoreTitle() {
 
 std::wstring BuildStatusLine() {
     return Fmt(L"UM %ls | LAT %ls | CACHE %ls", g_umOn ? L"ON" : L"OFF", g_latOn ? L"ON" : L"OFF",
-               !g_cacheOn ? L"OFF" : (HasLargeL3() ? L"ON" : L"ON (no big L3)"));
+               !g_cacheOn ? L"OFF" : (HasCachePlan() ? L"ON" : L"ON (n/a)"));
+}
+
+// Working set and page-fault rate of the game, so the effect of Unified Memory can be seen.
+// The fault counter includes soft faults, so only compare it with the toggle on and off.
+std::wstring BuildMemLine() {
+    static ULONG  lastFaults = 0;
+    static double lastT = 0.0, lastRate = 0.0;
+    PROCESS_MEMORY_COUNTERS pmc = {};
+    pmc.cb = sizeof(pmc);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return L"MEM unavailable";
+    const double t = NowSec();
+    if (lastT == 0.0) {
+        lastFaults = pmc.PageFaultCount;
+        lastT = t;
+    } else if (t - lastT >= 0.4) {
+        lastRate   = static_cast<double>(pmc.PageFaultCount - lastFaults) / (t - lastT);
+        lastFaults = pmc.PageFaultCount;
+        lastT      = t;
+    }
+    std::wstring line = Fmt(L"MEM %.0f MB | faults %.0f/s", pmc.WorkingSetSize / (1024.0 * 1024.0), lastRate);
+    const unsigned long long locked = g_umLockedMB.load();
+    if (locked) line += Fmt(L" | locked >= %llu MB", locked);
+    return line;
 }
 
 std::wstring BuildText(bool toast, bool oneLine) {
@@ -1139,11 +1702,19 @@ std::wstring BuildText(bool toast, bool oneLine) {
             out += Fmt(L"FPS %.1f  (%.2f ms)", r.fps, r.avgMs);
             out += sep;
             out += Fmt(L"1%% low %.1f FPS  max %.2f ms", r.low1PctFps, r.maxMs);
-            if (!oneLine) { out += L"\n"; out += Fmt(L"API: %ls", SourceName(src)); }
+            if (!oneLine) {
+                out += L"\n";
+                out += Fmt(L"API: %ls", SourceName(src));
+                if (!g_wrapper.empty()) out += L" | " + g_wrapper;
+            }
+        } else if (oneLine) {
+            out += Fmt(L"FPS --  (hooked: %ls)", HookedSummary().c_str());
         } else {
-            out += Fmt(L"FPS --  (waiting for frames, API: %ls)", SourceName(src));
+            out += L"FPS --  (no frames counted yet)\n";
+            out += Fmt(L"Hooked: %ls | Loaded: %ls", HookedSummary().c_str(), LoadedApiGuess());
         }
         out += sep;
+        if (!oneLine) { out += BuildMemLine(); out += L"\n"; }
     }
     out += BuildStatusLine();
     if (toast && oneLine) { out += sep; out += g_toast; }
@@ -1178,7 +1749,7 @@ void UpdateOverlay(ULONGLONG now) {
 
     POINT pt = {0, 0};
     ClientToScreen(game, &pt);
-    SetWindowPos(g_ovl, HWND_TOPMOST, pt.x + g_cfg.overlayX, pt.y + g_cfg.overlayY, 520, lines * 20 + 8,
+    SetWindowPos(g_ovl, HWND_TOPMOST, pt.x + g_cfg.overlayX, pt.y + g_cfg.overlayY, 600, lines * 20 + 8,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_ovl, nullptr, TRUE);
 }
@@ -1221,10 +1792,7 @@ void PollHotkeys() {
         } else {
             const bool on = !g_cacheOn.load();
             SetCache(on);
-            if (on && !HasLargeL3())
-                Toast(L"CPU Cache: ON (no big-L3 domain, nothing to steer)");
-            else
-                Toast(Fmt(L"CPU Cache (large L3 / V-Cache): %ls", on ? L"ON" : L"OFF"));
+            Toast(on ? L"CPU Cache: ON - " + Widen(g_topo.plan.reason) : std::wstring(L"CPU Cache: OFF"));
         }
     }
 }
@@ -1261,18 +1829,44 @@ DWORD WINAPI WorkerThread(LPVOID) {
     }
 
     g_fpsOn = g_cfg.startFps;
+
+    // Hooks first: the game may create its swap chain within the first moments, and
+    // the slower start-up work below (memory warming) must not delay installing them.
+    const ULONGLONG startTick = GetTickCount64();
+    if (hooksReady) TryInstallHooks(startTick);
+
     SetUm(g_cfg.startUm);
     SetCache(g_cfg.startCache); // before SetLat: cache steering takes precedence over PreferPerformanceCores
     SetLat(g_cfg.startLat);
 
     ULONGLONG nextHook = 0, nextUi = 0;
+    int loggedSource = 0;
     for (;;) {
         const ULONGLONG now = GetTickCount64();
         PumpMessages();
         PollHotkeys();
-        if (hooksReady && now >= nextHook) {
-            TryInstallHooks(now);
-            nextHook = now + 250;
+        if (hooksReady) {
+            ProcessPendingSwapChains();
+            if (now >= nextHook) {
+                TryInstallHooks(now);
+                // poll fast while the game is starting up, relax afterwards
+                nextHook = now + (now - startTick < 30000 ? 50 : 250);
+            }
+        }
+        if (hooksReady) MaybeInstallDummy(now - startTick, g_slotDXGI.ok);
+        static ULONGLONG nextFpsLog = 0;
+        if (g_cfg.logFpsSeconds > 0 && g_fpsOn && now >= nextFpsLog) {
+            nextFpsLog = now + static_cast<ULONGLONG>(g_cfg.logFpsSeconds) * 1000;
+            um::FrameStats st;
+            int src = SRC_NONE;
+            ReadStats(st, src);
+            if (st.valid) Log("FPS: %.1f (1%% low %.1f) from %ls%s", st.fps, st.low1PctFps, SourceName(src),
+                              g_extraPresenter.load() ? "; other swap chains/layers are ignored" : "");
+        }
+        const int published = g_srcPublished.load();
+        if (published != loggedSource) {
+            loggedSource = published;
+            Log("FPS: frames are now counted from %ls", SourceName(published) );
         }
         if (g_uiDirty || now >= nextUi) {
             UpdateOverlay(now);
