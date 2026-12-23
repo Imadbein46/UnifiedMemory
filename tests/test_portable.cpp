@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 
 static int g_fail = 0;
 
@@ -187,6 +188,133 @@ int main() {
         CHECK(s.ids.size() == 4 && s.ids.front() == 4 && s.ids.back() == 7);
     }
 
+    // --- cache plan across CPU shapes ----------------------------------------
+    {
+        const unsigned long long MB = 1024ull * 1024ull;
+        auto makeCpus = [](unsigned n) {
+            std::vector<CpuEntry> v;
+            for (unsigned i = 0; i < n; ++i) {
+                CpuEntry c; c.id = i; c.group = 0; c.lpi = static_cast<unsigned char>(i);
+                v.push_back(c);
+            }
+            return v;
+        };
+
+        // The user's machine from UnifiedMemory.log: 8 logical CPUs, one 12 MB L3.
+        {
+            CachePlan p = ChooseCachePlan({{12 * MB, 0, 0xFFull}}, makeCpus(8), 25, 8, true);
+            CHECK(p.kind == CacheKind::None);
+            CHECK(p.ids.empty());
+            CHECK(p.domains == 1);
+            CHECK(p.chosenBytes == 12 * MB);
+        }
+        // V-Cache dual CCD, 7950X3D-like: big domain wins
+        {
+            CachePlan p = ChooseCachePlan({{96 * MB, 0, 0xFFFFull}, {32 * MB, 0, 0xFFFF0000ull}}, makeCpus(32), 25, 8, true);
+            CHECK(p.kind == CacheKind::LargeL3 && p.ids.size() == 16 && p.ids.front() == 0);
+        }
+        // 7900X3D-like: V-Cache CCD only has 12 threads, still >= 8
+        {
+            CachePlan p = ChooseCachePlan({{96 * MB, 0, 0xFFFull}, {32 * MB, 0, 0xFFF000ull}}, makeCpus(24), 25, 8, true);
+            CHECK(p.kind == CacheKind::LargeL3 && p.ids.size() == 12);
+        }
+        // Equal dual CCD (5950X-like, 16 threads each): pin to CCD0, only when allowed
+        {
+            std::vector<CacheEntry> c = {{32 * MB, 0, 0xFFFFull}, {32 * MB, 0, 0xFFFF0000ull}};
+            CachePlan p = ChooseCachePlan(c, makeCpus(32), 25, 8, true);
+            CHECK(p.kind == CacheKind::EqualDomain && p.ids.size() == 16 && p.ids.front() == 0 && p.ids.back() == 15);
+            CHECK(ChooseCachePlan(c, makeCpus(32), 25, 8, false).kind == CacheKind::None);
+        }
+        // Ryzen 3600-like: two CCX of 6 threads, below the 8-thread guard -> untouched
+        {
+            CachePlan p = ChooseCachePlan({{16 * MB, 0, 0x3Full}, {16 * MB, 0, 0xFC0ull}}, makeCpus(12), 25, 8, true);
+            CHECK(p.kind == CacheKind::None && p.ids.empty());
+        }
+        // Ryzen 3700X-like: two CCX of 8 threads -> one CCX
+        {
+            CachePlan p = ChooseCachePlan({{16 * MB, 0, 0xFFull}, {16 * MB, 0, 0xFF00ull}}, makeCpus(16), 25, 8, true);
+            CHECK(p.kind == CacheKind::EqualDomain && p.ids.size() == 8 && p.ids.front() == 0);
+        }
+        // Four equal domains where the second has more CPUs: the biggest domain wins
+        {
+            std::vector<CacheEntry> c = {{16 * MB, 0, 0x0Full}, {16 * MB, 0, 0x3F0ull}, {16 * MB, 0, 0x3C00ull}, {16 * MB, 0, 0xC000ull}};
+            CachePlan p = ChooseCachePlan(c, makeCpus(16), 25, 4, true);
+            CHECK(p.kind == CacheKind::EqualDomain && p.ids.size() == 6 && p.ids.front() == 4);
+        }
+        // Asymmetric but the large domain is tiny -> refuse rather than squeeze the game
+        {
+            CachePlan p = ChooseCachePlan({{64 * MB, 0, 0x0Full}, {16 * MB, 0, 0xFF0ull}}, makeCpus(12), 25, 8, true);
+            CHECK(p.kind == CacheKind::None);
+        }
+        // no cache information at all
+        CHECK(ChooseCachePlan({}, makeCpus(8), 25, 8, true).kind == CacheKind::None);
+    }
+
+    // --- cache plan on Intel shapes -------------------------------------------
+    {
+        const unsigned long long MB = 1024ull * 1024ull;
+        // helper: n logical CPUs, the first `nFast` in efficiency class `fastClass`, the rest in class 0
+        auto cpusWith = [](unsigned n, unsigned nFast, unsigned char fastClass) {
+            std::vector<CpuEntry> v;
+            for (unsigned i = 0; i < n; ++i) {
+                CpuEntry c; c.id = i; c.group = 0; c.lpi = static_cast<unsigned char>(i);
+                c.eff = i < nFast ? fastClass : 0;
+                v.push_back(c);
+            }
+            return v;
+        };
+        const std::vector<CacheEntry> oneL3_12 = {{12 * MB, 0, 0xFFull}};
+
+        // i3-12100-like (the user's log): 4P/8T, single 12 MB L3, one core class -> nothing to steer
+        {
+            CachePlan p = ChooseCachePlan(oneL3_12, cpusWith(8, 0, 0), 25, 8, true);
+            CHECK(p.kind == CacheKind::None && p.ids.empty());
+            CHECK(std::string(p.reason) == "single L3 domain, nothing to steer");
+        }
+        // i5-12600K-like: 6P (12 threads) + 4E, one 20 MB L3 -> P-cores
+        {
+            CachePlan p = ChooseCachePlan({{20 * MB, 0, 0xFFFFull}}, cpusWith(16, 12, 1), 25, 8, true);
+            CHECK(p.kind == CacheKind::FastCores && p.ids.size() == 12 && p.ids.front() == 0 && p.ids.back() == 11);
+        }
+        // i9-13900K-like: 8P (16 threads) + 16E, one 36 MB L3 -> P-cores
+        {
+            CachePlan p = ChooseCachePlan({{36 * MB, 0, 0xFFFFFFFFull}}, cpusWith(32, 16, 1), 25, 8, true);
+            CHECK(p.kind == CacheKind::FastCores && p.ids.size() == 16);
+        }
+        // small hybrid laptop chip: 2P (4 threads) + 8E -> too few P threads, left alone
+        {
+            CachePlan p = ChooseCachePlan({{12 * MB, 0, 0x3FFull}}, cpusWith(12, 4, 1), 25, 8, true);
+            CHECK(p.kind == CacheKind::None && p.ids.empty());
+        }
+        // hybrid pinning switched off
+        {
+            CachePlan p = ChooseCachePlan({{20 * MB, 0, 0xFFFFull}}, cpusWith(16, 12, 1), 25, 8, true, false);
+            CHECK(p.kind == CacheKind::None);
+        }
+        // Core Ultra-like: three classes (P=2, E=1, LP-E=0) -> only the fastest class
+        {
+            std::vector<CpuEntry> v;
+            for (unsigned i = 0; i < 22; ++i) {
+                CpuEntry c; c.id = i; c.lpi = static_cast<unsigned char>(i);
+                c.eff = i < 12 ? 2 : (i < 20 ? 1 : 0);
+                v.push_back(c);
+            }
+            CachePlan p = ChooseCachePlan({{24 * MB, 0, 0x3FFFFFull}}, v, 25, 8, true);
+            CHECK(p.kind == CacheKind::FastCores && p.ids.size() == 12 && p.ids.back() == 11);
+        }
+        // hybrid CPU with no L3 data still works
+        {
+            CachePlan p = ChooseCachePlan({}, cpusWith(16, 12, 1), 25, 8, true);
+            CHECK(p.kind == CacheKind::FastCores && p.ids.size() == 12);
+        }
+        // two-domain Xeon-like layout (equal L3s) still pins one domain
+        {
+            std::vector<CacheEntry> c = {{36 * MB, 0, 0xFFFFull}, {36 * MB, 0, 0xFFFF0000ull}};
+            CachePlan p = ChooseCachePlan(c, cpusWith(32, 0, 0), 25, 8, true);
+            CHECK(p.kind == CacheKind::EqualDomain && p.ids.size() == 16 && p.ids.front() == 0);
+        }
+    }
+
     // --- CPU topology: hybrid P/E cores ---------------------------------------
     {
         std::vector<CpuEntry> cpus;
@@ -200,6 +328,46 @@ int main() {
         for (CpuEntry& c : cpus) c.eff = 0;
         CHECK(SelectFastestCores(cpus).empty()); // homogeneous
         CHECK(SelectFastestCores({}).empty());
+    }
+
+    // --- presenter selection (regressions measured with the Wine test game) ----
+    {
+        using V = PresenterSelector::Verdict;
+        const unsigned long long big = 640ull * 480ull, small = 320ull * 240ull;
+        // helper: feed a presenter the way the plugin does, return true if counted
+        auto feed = [](PresenterSelector& s, unsigned long long k, int rank, unsigned long long area, double t) {
+            return s.Touch(k, t) || s.Offer(k, rank, area, t) != V::Ignore;
+        };
+        { // two swap chains presented alternately: only one is counted (was 97 FPS for a 48 FPS game)
+            PresenterSelector s; int n = 0;
+            for (int i = 0; i < 50; ++i) { n += feed(s, 1, 2, big, i * 0.02); n += feed(s, 2, 2, big, i * 0.02 + 0.001); }
+            CHECK(n == 50);
+        }
+        { // wrapper + real swap chain on another thread at a higher rate: stays on the first
+            PresenterSelector s; CHECK(feed(s, 1, 2, big, 0.0));
+            for (int i = 1; i < 100; ++i) CHECK(!feed(s, 2, 2, big, i * 0.005));
+        }
+        { // D3D12 on a translation layer: DXGI replaces Vulkan (was labelled "Vulkan")
+            PresenterSelector s; CHECK(feed(s, 9, 1, 0, 0.0));
+            CHECK(s.Offer(1, 2, big, 0.01) == V::Adopted);
+            CHECK(!feed(s, 9, 1, 0, 0.02));
+        }
+        { // a tiny higher-rank overlay does not steal from a bigger lower-rank game window
+            PresenterSelector s; CHECK(feed(s, 1, 1, big, 0.0));
+            CHECK(!feed(s, 2, 2, small, 0.01));
+        }
+        { // small window seen first, main window replaces it
+            PresenterSelector s; CHECK(feed(s, 2, 2, small, 0.0));
+            CHECK(s.Offer(1, 2, big, 0.01) == V::Adopted);
+            CHECK(!feed(s, 2, 2, small, 0.02));
+        }
+        { // swap chain recreated (resolution change): taken over after the old one goes quiet
+            PresenterSelector s; CHECK(feed(s, 1, 2, big, 0.0));
+            CHECK(!feed(s, 3, 2, big, 0.5));
+            CHECK(s.Offer(3, 2, big, 1.2) == V::Adopted);
+            s.Reset();
+            CHECK(s.Offer(4, 0, 0, 1.3) == V::Adopted);
+        }
     }
 
     // --- ClampInt / Trim ----------------------------------------------------
