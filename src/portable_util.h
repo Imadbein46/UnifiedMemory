@@ -92,6 +92,50 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Which presenter gets counted
+// ---------------------------------------------------------------------------
+// A process can present through several objects at once: a wrapper (ReShade,
+// OptiScaler) around the real swap chain, a frame-generation thread, an overlay
+// or second window, or a translation layer (D3D on Vulkan). Counting all of them
+// adds the rates together, so exactly one presenter is counted:
+//   * the first one seen, until it goes quiet for `idleSec`;
+//   * an application-level API (higher `rank`) replaces a lower-level one;
+//   * a clearly larger window (> 1.5x area) replaces a smaller one of equal rank.
+class PresenterSelector {
+public:
+    explicit PresenterSelector(double idleSec = 1.0) : idle_(idleSec) {}
+
+    enum class Verdict { Ignore, Count, Adopted };
+
+    // Fast path: true (and refreshes it) when `key` is the counted presenter.
+    bool Touch(unsigned long long key, double t) {
+        if (key_ == 0 || key != key_) return false;
+        last_ = t;
+        return true;
+    }
+
+    // For any other presenter. `area` is its window area in pixels (0 = unknown).
+    Verdict Offer(unsigned long long key, int rank, unsigned long long area, double t) {
+        if (Touch(key, t)) return Verdict::Count;
+        bool take = key_ == 0 || t - last_ > idle_;
+        if (!take && rank > rank_) take = area == 0 || area_ == 0 || area >= area_;
+        if (!take && rank == rank_) take = area_ != 0 && area > area_ + area_ / 2;
+        if (!take) return Verdict::Ignore;
+        key_ = key; rank_ = rank; area_ = area; last_ = t;
+        return Verdict::Adopted;
+    }
+
+    void Reset() { key_ = 0; rank_ = 0; area_ = 0; last_ = 0.0; }
+
+private:
+    double             idle_;
+    unsigned long long key_  = 0;
+    int                rank_ = 0;
+    unsigned long long area_ = 0;
+    double             last_ = 0.0;
+};
+
+// ---------------------------------------------------------------------------
 // CPU topology selection (pure logic; the plugin feeds it data from Windows)
 // ---------------------------------------------------------------------------
 
@@ -162,6 +206,105 @@ inline std::vector<unsigned long> SelectFastestCores(const std::vector<CpuEntry>
     for (const CpuEntry& c : cpus) if (c.eff == mx) ids.push_back(c.id);
     if (ids.size() == cpus.size()) ids.clear();
     return ids;
+}
+
+enum class CacheKind { None = 0, LargeL3 = 1, EqualDomain = 2, FastCores = 3 };
+
+struct CachePlan {
+    CacheKind                  kind = CacheKind::None;
+    std::vector<unsigned long> ids;           // CPU set ids to run on (empty when kind == None)
+    size_t                     domains = 0;
+    unsigned long long         maxBytes = 0, minBytes = 0, chosenBytes = 0;
+    const char*                reason = "not probed"; // short ASCII text, shown on screen / in the log
+};
+
+// Decides where a game should run so it stays on the cores with the best cache:
+//   * unequal L3 domains (AMD 3D V-Cache dual-CCD)  -> the largest one
+//   * several equal domains (multi-CCX / multi-CCD) -> one of them (needs `pinEqualDomains`)
+//   * hybrid CPU with one L3 (Intel P+E cores)      -> the performance cores, which have
+//     private L2 and faster L3 access (needs `pinFastCores`)
+//   * a single L3 on a uniform CPU (most Intel, single-CCD AMD) -> nothing to do
+// A group with fewer than `minLogicalCpus` logical CPUs is never chosen, so the game
+// is never squeezed onto a handful of threads.
+inline CachePlan ChooseCachePlan(const std::vector<CacheEntry>& caches,
+                                 const std::vector<CpuEntry>& cpus,
+                                 int minAdvantagePct, size_t minLogicalCpus,
+                                 bool pinEqualDomains, bool pinFastCores = true) {
+    CachePlan p;
+    p.domains = caches.size();
+
+    // --- AMD-style: L3 domains that differ or repeat ---------------------------
+    if (caches.size() > 1) {
+        const L3Selection s = SelectLargeL3(caches, cpus, minAdvantagePct);
+        p.maxBytes = s.maxBytes;
+        p.minBytes = s.minBytes;
+
+        if (s.asymmetric) {
+            if (s.ids.size() < minLogicalCpus) {
+                p.reason = "largest L3 domain has too few CPUs";
+                return p;
+            }
+            p.kind        = CacheKind::LargeL3;
+            p.ids         = s.ids;
+            p.chosenBytes = s.maxBytes;
+            p.reason      = "pinned to the largest L3 (3D V-Cache)";
+            return p;
+        }
+
+        if (pinEqualDomains) {
+            // Equal domains: most logical CPUs wins, then larger L3, then lowest CPU id.
+            std::vector<unsigned long> best;
+            unsigned long long bestBytes = 0;
+            for (const CacheEntry& c : caches) {
+                std::vector<unsigned long> ids;
+                for (const CpuEntry& cpu : cpus)
+                    if (cpu.group == c.group && cpu.lpi < 64 && ((c.mask >> cpu.lpi) & 1ull))
+                        ids.push_back(cpu.id);
+                if (ids.empty()) continue;
+                std::sort(ids.begin(), ids.end());
+                const bool better =
+                    best.empty() || ids.size() > best.size() ||
+                    (ids.size() == best.size() && (c.sizeBytes > bestBytes ||
+                                                   (c.sizeBytes == bestBytes && ids.front() < best.front())));
+                if (better) { best = ids; bestBytes = c.sizeBytes; }
+            }
+            if (best.size() >= minLogicalCpus) {
+                p.kind        = CacheKind::EqualDomain;
+                p.ids         = best;
+                p.chosenBytes = bestBytes;
+                p.reason      = "pinned to one L3 domain (CCX/CCD)";
+                return p;
+            }
+            p.reason = "L3 domains too small to pin a game";
+            return p;
+        }
+        p.reason = "equal L3 domains, PinEqualL3Domains=0";
+        return p;
+    }
+
+    if (caches.size() == 1) {
+        p.maxBytes = p.minBytes = p.chosenBytes = caches[0].sizeBytes;
+    }
+
+    // --- Intel-style: one L3, but P-cores and E-cores -------------------------
+    const std::vector<unsigned long> fast = SelectFastestCores(cpus);
+    if (!fast.empty()) {
+        if (!pinFastCores) {
+            p.reason = "hybrid CPU, PinPerformanceCoresOnHybrid=0";
+            return p;
+        }
+        if (fast.size() < minLogicalCpus) {
+            p.reason = "hybrid CPU, too few P-core threads to pin";
+            return p;
+        }
+        p.kind   = CacheKind::FastCores;
+        p.ids    = fast;
+        p.reason = "pinned to the performance cores (hybrid)";
+        return p;
+    }
+
+    p.reason = caches.empty() ? "no L3 information" : "single L3 domain, nothing to steer";
+    return p;
 }
 
 // ---------------------------------------------------------------------------
